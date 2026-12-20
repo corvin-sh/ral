@@ -3765,7 +3765,12 @@ impl<'a> Checker<'a> {
             if !transaction.ensures.is_empty() {
                 let mut post_vars = vars.clone();
                 for row in &transaction.rows {
-                    let table = self.program.tables.iter().find(|table| table.name == row.table).unwrap();
+                    let table = self
+                        .program
+                        .tables
+                        .iter()
+                        .find(|table| table.name == row.table)
+                        .unwrap();
                     for field in &table.fields {
                         post_vars.insert(format!("after.{}.{}", row.name, field.name), self.ty(&field.ty)?);
                     }
@@ -3773,7 +3778,10 @@ impl<'a> Checker<'a> {
                 for postcondition in &transaction.ensures {
                     unique(&mut guards, &postcondition.name, "postcondition")?;
                     if preserves.contains(&postcondition.name) {
-                        return Err(format!("line {}: duplicate postcondition {}", postcondition.line, postcondition.name));
+                        return Err(format!(
+                            "line {}: duplicate postcondition {}",
+                            postcondition.line, postcondition.name
+                        ));
                     }
                     self.unify(self.infer(&postcondition.expr, &post_vars)?, Ty::Bool)?;
                 }

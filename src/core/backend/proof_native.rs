@@ -83,6 +83,7 @@ impl Trace {
         self.events.push(json!({"kind": "write", "op": op, "target": target}));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn call(
         &mut self,
         line: usize,
