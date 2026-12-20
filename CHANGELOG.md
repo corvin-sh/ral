@@ -5,9 +5,10 @@ All notable changes to RAL are documented here. The format follows
 [SemVer](https://semver.org/) with 0.x meaning "language surface may still
 shift".
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-20
 
-First public release. The date is set on the day the repository is published.
+Initial public release, source-available under FSL-1.1-ALv2. A research release:
+not hardened for production use.
 
 ### Examples
 
