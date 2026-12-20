@@ -28,7 +28,12 @@ fn write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
 }
 
 fn compile_and_build(
-    source: &Path, text: &str, directory: &Path, binary: Option<&Path>, seq_layout: bool, proof_native: bool,
+    source: &Path,
+    text: &str,
+    directory: &Path,
+    binary: Option<&Path>,
+    seq_layout: bool,
+    proof_native: bool,
 ) -> Result<(), String> {
     let mut witnesses = proof_native.then(Vec::new);
     let generated = crate::core::compile(source, directory, seq_layout, witnesses.as_mut())?;
@@ -95,13 +100,22 @@ fn compile_and_build(
     let mut native = None;
     if seq_layout {
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let info = Command::new(&rustc).arg("-vV").output().map_err(|e| format!("cannot identify rustc: {e}"))?;
+        let info = Command::new(&rustc)
+            .arg("-vV")
+            .output()
+            .map_err(|e| format!("cannot identify rustc: {e}"))?;
         let version = String::from_utf8(info.stdout).map_err(|e| e.to_string())?;
-        let triple = version.lines().find_map(|s| s.strip_prefix("host: "))
-            .filter(|s| info.status.success() && !s.is_empty()).ok_or("cannot identify rustc host")?;
+        let triple = version
+            .lines()
+            .find_map(|s| s.strip_prefix("host: "))
+            .filter(|s| info.status.success() && !s.is_empty())
+            .ok_or("cannot identify rustc host")?;
         command.env("RUSTC", rustc).arg("--target").arg(triple);
         native = Some(target.join(triple));
-        write_json(&directory.join("seq-toolchain.json"), &json!({"target": triple, "rustc": version}))?;
+        write_json(
+            &directory.join("seq-toolchain.json"),
+            &json!({"target": triple, "rustc": version}),
+        )?;
     }
     write_json(
         &directory.join("backend-invocation.json"),
@@ -134,8 +148,10 @@ fn compile_and_build(
     if let Some(functions) = witnesses {
         let proofs = directory.join("proofs");
         fs::create_dir(&proofs).map_err(|e| format!("core proofs directory: {e}"))?;
-        let artifact = binary.map(|_| fs::read(&built).map(|data| sha256(&data)))
-            .transpose().map_err(|e| format!("read built Core artifact: {e}"))?;
+        let artifact = binary
+            .map(|_| fs::read(&built).map(|data| sha256(&data)))
+            .transpose()
+            .map_err(|e| format!("read built Core artifact: {e}"))?;
         let mut packet = json!({
             "schema": "ral.proof-native.v2",
             "source_sha256": source_hash,
@@ -154,15 +170,19 @@ fn compile_and_build(
             .map_err(|e| e.to_string())?
             .as_nanos();
         let temporary = super::suffix(binary, &format!(".install-{}-{stamp}", std::process::id()));
-        fs::copy(&built, &temporary)
-            .map_err(|e| format!("install {}: {e}", binary.display()))?;
+        fs::copy(&built, &temporary).map_err(|e| format!("install {}: {e}", binary.display()))?;
         fs::rename(&temporary, binary).map_err(|e| format!("install {}: {e}", binary.display()))?;
     }
     Ok(())
 }
 
 pub(crate) fn execute(
-    source: &Path, text: &str, binary: Option<PathBuf>, directory: &Path, seq_layout: bool, proof_native: bool,
+    source: &Path,
+    text: &str,
+    binary: Option<PathBuf>,
+    directory: &Path,
+    seq_layout: bool,
+    proof_native: bool,
 ) -> Result<(), String> {
     let directory = directory.to_path_buf();
     super::fresh_directory(&directory)?;

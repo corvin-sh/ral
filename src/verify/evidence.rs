@@ -88,7 +88,9 @@ impl Graph {
     }
 
     fn conditional(&mut self, term: &str, condition: &str, yes: &str, no: &str, sort: &str) {
-        let Some(test) = self.get(condition, "Prop") else { return };
+        let Some(test) = self.get(condition, "Prop") else {
+            return;
+        };
         let Some(y) = self.get(yes, sort) else { return };
         let Some(n) = self.get(no, sort) else { return };
         self.add(term, json!([sort, "ite", test, y, n]));

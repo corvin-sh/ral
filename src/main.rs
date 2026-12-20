@@ -52,6 +52,7 @@ fn check_certificate(directory: &Path) -> Result<(), String> {
 
 /// Run the verification/build pipeline for an API program (non-core source).
 /// `directory` is the fresh receipt (check) or build (`BINARY.build`) directory.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pipeline(
     text: &str,
     program: &ast::Program,
