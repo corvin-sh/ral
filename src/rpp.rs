@@ -28,7 +28,8 @@ fn driver(args: &[OsString]) -> Result<Command, String> {
 }
 
 fn invoke(args: &[OsString]) -> Result<(Output, Value), (Value, String)> {
-    let output = driver(args).map_err(failure)?
+    let output = driver(args)
+        .map_err(failure)?
         .output()
         .map_err(|e| failure(format!("cannot launch RPP driver: {e}")))?;
     // One JSON result line is the driver's entire stdout contract. Do not treat
@@ -49,9 +50,16 @@ fn failure(message: String) -> (Value, String) {
 }
 
 fn message(value: &Value) -> String {
-    value.get("message").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
-        format!("RPP driver returned status {}", value["status"].as_str().unwrap_or("unknown"))
-    })
+    value
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "RPP driver returned status {}",
+                value["status"].as_str().unwrap_or("unknown")
+            )
+        })
 }
 
 pub(crate) fn forward(args: &[OsString]) -> i32 {
@@ -73,19 +81,25 @@ pub(crate) fn forward(args: &[OsString]) -> i32 {
                 return 0;
             }
             if accepted {
-                println!("{}", json!({
-                    "status": "blocked",
-                    "message": format!("RPP driver returned {} but exited {}", value["status"], output.status),
-                    "driver": value
-                }));
+                println!(
+                    "{}",
+                    json!({
+                        "status": "blocked",
+                        "message": format!("RPP driver returned {} but exited {}", value["status"], output.status),
+                        "driver": value
+                    })
+                );
             } else if value.get("message").and_then(Value::as_str).is_some() {
                 println!("{value}");
             } else {
-                println!("{}", json!({
-                    "status": value["status"],
-                    "message": message(&value),
-                    "driver": value
-                }));
+                println!(
+                    "{}",
+                    json!({
+                        "status": value["status"],
+                        "message": message(&value),
+                        "driver": value
+                    })
+                );
             }
             output.status.code().filter(|code| *code != 0).unwrap_or(1)
         }
@@ -102,9 +116,14 @@ pub(crate) fn pack(
     package: &Path,
     artifact: Option<&Path>,
 ) -> Result<Value, (Value, String)> {
-    let mut args: Vec<OsString> = vec!["pack".into(), source.as_os_str().to_owned(),
-        "--evidence".into(), evidence.as_os_str().to_owned(),
-        "-o".into(), package.as_os_str().to_owned()];
+    let mut args: Vec<OsString> = vec![
+        "pack".into(),
+        source.as_os_str().to_owned(),
+        "--evidence".into(),
+        evidence.as_os_str().to_owned(),
+        "-o".into(),
+        package.as_os_str().to_owned(),
+    ];
     if let Some(artifact) = artifact {
         args.push("--artifact".into());
         args.push(artifact.as_os_str().to_owned());
@@ -119,6 +138,9 @@ pub(crate) fn pack(
         } else {
             value
         };
-        Err((value, format!("RPP package failed: {reason} (driver exit {})", output.status)))
+        Err((
+            value,
+            format!("RPP package failed: {reason} (driver exit {})", output.status),
+        ))
     }
 }

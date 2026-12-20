@@ -15,7 +15,14 @@ fn fixture(script: &str) -> (PathBuf, PathBuf) {
 #[test]
 fn package_cannot_replace_the_binary_output() {
     let output = Command::new(env!("CARGO_BIN_EXE_ralc"))
-        .args(["build", "examples/transfer.ral", "-o", "same-output", "--rpp", "./same-output"])
+        .args([
+            "build",
+            "examples/transfer.ral",
+            "-o",
+            "same-output",
+            "--rpp",
+            "./same-output",
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -37,7 +44,8 @@ fn proof_never_resolves_a_relative_script_override() {
 
 #[test]
 fn proof_refuses_zero_exit_with_blocked_json() {
-    let (directory, script) = fixture("import json\nprint(json.dumps({'status':'blocked','message':'missing proof'}))\n");
+    let (directory, script) =
+        fixture("import json\nprint(json.dumps({'status':'blocked','message':'missing proof'}))\n");
     let output = Command::new(env!("CARGO_BIN_EXE_ralc"))
         .env("RAL_RPP", &script)
         .args(["proof", "verify", "bundle.rpp"])

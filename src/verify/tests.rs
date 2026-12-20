@@ -912,13 +912,23 @@ fn ensured_transition_and_transaction_prove_simultaneous_outputs() {
     let bad_unchanged = source.replace("after.row.active == row.active", "after.row.active != row.active");
     let error = verify(&bad_unchanged).unwrap_err();
     assert!(error.contains("Account.credit postcondition same_status"), "{error}");
-    let bad_transfer = source.replace("set source.balance = source.balance - amount;", "set source.balance = source.balance;");
+    let bad_transfer = source.replace(
+        "set source.balance = source.balance - amount;",
+        "set source.balance = source.balance;",
+    );
     let error = verify(&bad_transfer).unwrap_err();
-    assert!(error.contains("transaction transfer postcondition conserved"), "{error}");
+    assert!(
+        error.contains("transaction transfer postcondition conserved"),
+        "{error}"
+    );
 
     // Keying changes replay semantics, not the obligation on a fresh output.
-    verify(&source.replace("transition credit(", "keyed transition credit(")
-        .replace("transaction transfer(", "keyed transaction transfer(")).unwrap();
+    verify(
+        &source
+            .replace("transition credit(", "keyed transition credit(")
+            .replace("transaction transfer(", "keyed transaction transfer("),
+    )
+    .unwrap();
 
     for bad in [
         source.replace("after.row.balance", "after.row.missing"),
@@ -936,10 +946,16 @@ fn ensured_transition_and_transaction_prove_simultaneous_outputs() {
         rejects(&bad);
     }
     // A parameter named `after` without any operation postcondition remains legal.
-    verify("type N = Int[0, 5]; table T { balance: N;
-        transition t(after: N) { set balance = after; } }").unwrap();
-    verify("type N = Int[0, 5]; table T { balance: N; }
-        transaction t(after: T, other: T)() { set after.balance = after.balance; }").unwrap();
+    verify(
+        "type N = Int[0, 5]; table T { balance: N;
+        transition t(after: N) { set balance = after; } }",
+    )
+    .unwrap();
+    verify(
+        "type N = Int[0, 5]; table T { balance: N; }
+        transaction t(after: T, other: T)() { set after.balance = after.balance; }",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -963,35 +979,75 @@ fn ensured_output_has_typed_goals_under_the_guard_domain() {
     let source = include_str!("../../examples/ensured-transfer.ral");
     let program = crate::parser::parse(source).unwrap();
     let dir = std::env::temp_dir().join(format!(
-        "ral-ensured-typed-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        "ral-ensured-typed-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&dir).unwrap();
     check(&program, &dir, Some(source)).unwrap();
     let doc: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("typed-vc.json")).unwrap()).unwrap();
     let rows = doc["queries"].as_array().unwrap();
-    let goal = |label: &str| rows.iter().find(|row| row["label"].as_str().unwrap().contains(label)).unwrap();
+    let goal = |label: &str| {
+        rows.iter()
+            .find(|row| row["label"].as_str().unwrap().contains(label))
+            .unwrap()
+    };
     let single_domain = goal("transition Account.credit guard domain");
     let multi_domain = goal("transaction transfer guard domain");
     for (label, domain, binders) in [
-        ("Account.credit postcondition credited", single_domain, vec!["amount", "row.balance", "row.active"]),
-        ("transaction transfer postcondition conserved", multi_domain,
-            vec!["amount", "source.balance", "source.active", "destination.balance", "destination.active"]),
-        ("transaction transfer postcondition unchanged", multi_domain,
-            vec!["amount", "source.balance", "source.active", "destination.balance", "destination.active"]),
+        (
+            "Account.credit postcondition credited",
+            single_domain,
+            vec!["amount", "row.balance", "row.active"],
+        ),
+        (
+            "transaction transfer postcondition conserved",
+            multi_domain,
+            vec![
+                "amount",
+                "source.balance",
+                "source.active",
+                "destination.balance",
+                "destination.active",
+            ],
+        ),
+        (
+            "transaction transfer postcondition unchanged",
+            multi_domain,
+            vec![
+                "amount",
+                "source.balance",
+                "source.active",
+                "destination.balance",
+                "destination.active",
+            ],
+        ),
     ] {
         let post = goal(label);
         assert_eq!(domain["kind"], "exists");
         assert_eq!(post["kind"], "forall");
-        assert_eq!(post["premises"], domain["premises"], "{label} must use exactly the guard domain");
+        assert_eq!(
+            post["premises"], domain["premises"],
+            "{label} must use exactly the guard domain"
+        );
         assert!(post["goal"].as_u64().is_some(), "{label} has no positive goal");
-        assert_eq!(post["binders"].as_array().unwrap().iter()
-            .map(|binder| binder["source"].as_str().unwrap()).collect::<Vec<_>>(), binders);
+        assert_eq!(
+            post["binders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|binder| binder["source"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            binders
+        );
     }
     fs::remove_dir_all(&dir).unwrap();
 
     let bad = source.replace("set balance = row.balance + amount;", "set balance = row.balance;");
     let dir = std::env::temp_dir().join(format!(
-        "ral-ensured-failed-typed-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        "ral-ensured-failed-typed-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&dir).unwrap();
     let error = check(&crate::parser::parse(&bad).unwrap(), &dir, Some(&bad)).unwrap_err();
@@ -1035,7 +1091,9 @@ fn typed_evidence_scopes_bool_and_integer_branches() {
         fn by_count(x: N) -> N { if x == 1 { 2 } else { x } }";
     let program = crate::parser::parse(source).unwrap();
     let dir = std::env::temp_dir().join(format!(
-        "ral-typed-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        "ral-typed-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&dir).unwrap();
     check(&program, &dir, Some(source)).unwrap();
@@ -1063,7 +1121,10 @@ fn typed_evidence_rejects_unsupported_and_failed_queries_without_publication() {
             "type N = Int[0, 3]; fn wrong(x: N) -> N { x + 1 }",
             "unproved obligation",
         ),
-        ("type N = Int[0, 3]; type M = Option[N]; fn identity(x: M) -> M { x }", "unsupported typed VC type"),
+        (
+            "type N = Int[0, 3]; type M = Option[N]; fn identity(x: M) -> M { x }",
+            "unsupported typed VC type",
+        ),
     ] {
         let dir = std::env::temp_dir().join(format!(
             "ral-typed-{}-{}",

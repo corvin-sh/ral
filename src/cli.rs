@@ -444,15 +444,27 @@ fn execute(
         outcome.keep_receipts = true;
     }
     if options.proof_native && (no_receipts || !crate::core::is_source(text)) {
-        return Err((Code::Check, "--proof-native requires executable Core and retained receipts".into()));
+        return Err((
+            Code::Check,
+            "--proof-native requires executable Core and retained receipts".into(),
+        ));
     }
     if options.seq_layout && (binary.is_none() || !crate::core::is_source(text)) {
-        return Err((Code::Check, "--seq-layout requires `build` and an executable core module".into()));
+        return Err((
+            Code::Check,
+            "--seq-layout requires `build` and an executable core module".into(),
+        ));
     }
     if let (Some(package), Some(out)) = (&options.rpp, &binary) {
         let destination = |path: &Path| -> Result<PathBuf, String> {
-            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            Ok(parent.canonicalize().map_err(|e| e.to_string())?.join(path.file_name().ok_or("missing output name")?))
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            Ok(parent
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .join(path.file_name().ok_or("missing output name")?))
         };
         if destination(package).map_err(env_error)? == destination(out).map_err(env_error)? {
             return Err((Code::Check, "--rpp must differ from the binary output".into()));
@@ -479,8 +491,15 @@ fn execute(
         }
         require_tool("cargo", "install Rust from https://rustup.rs").map_err(env_error)?;
         outcome.receipts = Some(directory.clone());
-        return crate::core_driver::execute(source, text, binary, &directory, options.seq_layout, options.proof_native)
-            .map_err(|e| (Code::classify(&e, Code::Check), e));
+        return crate::core_driver::execute(
+            source,
+            text,
+            binary,
+            &directory,
+            options.seq_layout,
+            options.proof_native,
+        )
+        .map_err(|e| (Code::classify(&e, Code::Check), e));
     }
     let program = crate::parser::parse(text).map_err(|e| (Code::classify(&e, Code::Parse), e))?;
     require_tool("z3", "install with `brew install z3` or `apt install z3`").map_err(env_error)?;

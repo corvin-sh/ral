@@ -1439,7 +1439,9 @@ impl<'a> Parser<'a> {
             let line = self.current().line;
             if self.at("require") {
                 if !transition.assignments.is_empty() || !transition.ensures.is_empty() {
-                    return Err(format!("line {line}: require predicates must precede ensure and set clauses"));
+                    return Err(format!(
+                        "line {line}: require predicates must precede ensure and set clauses"
+                    ));
                 }
                 self.pos += 1;
                 transition.requires.push(self.named_expr(line)?);
@@ -1606,7 +1608,9 @@ impl<'a> Parser<'a> {
             let line = self.current().line;
             if self.take("require") {
                 if !transaction.assignments.is_empty() || !transaction.ensures.is_empty() {
-                    return Err(format!("line {line}: require predicates must precede ensure and set clauses"));
+                    return Err(format!(
+                        "line {line}: require predicates must precede ensure and set clauses"
+                    ));
                 }
                 transaction.requires.push(self.named_expr(line)?);
             } else if self.take("preserve") {
@@ -1934,10 +1938,15 @@ impl<'a> Parser<'a> {
             self.expect(".")?;
             ExprKind::Var(format!("row.{}", self.identifier()?))
         } else if self.at("after")
-            && matches!(self.tokens.get(self.pos + 1).map(|token| token.kind), Some(TokenKind::Symbol(".")))
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|token| token.kind),
+                Some(TokenKind::Symbol("."))
+            )
             && matches!(self.tokens.get(self.pos + 2).map(|token| token.kind), Some(TokenKind::Word(row)) if self.after_rows.iter().any(|name| name == row))
         {
-            let TokenKind::Word(row) = self.tokens[self.pos + 2].kind else { unreachable!() };
+            let TokenKind::Word(row) = self.tokens[self.pos + 2].kind else {
+                unreachable!()
+            };
             self.pos += 3;
             self.expect(".")?;
             ExprKind::Var(format!("after.{row}.{}", self.identifier()?))

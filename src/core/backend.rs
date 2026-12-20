@@ -658,7 +658,12 @@ impl<'a> Context<'a> {
                 }
                 let code = match &mut self.trace {
                     Some(trace) => trace.mutation(
-                        line, name, &actual[0], element, (&target, index.as_deref(), &item.code), start..item_start,
+                        line,
+                        name,
+                        &actual[0],
+                        element,
+                        (&target, index.as_deref(), &item.code),
+                        start..item_start,
                     ),
                     None => match index {
                         Some(i) => format!("host::set_at({target}, {i}, {})?", item.code),
@@ -666,7 +671,11 @@ impl<'a> Context<'a> {
                         None => format!("host::append_to({target}, {})?", item.code),
                     },
                 };
-                return Ok(Value { ty: Ty::Int, code, borrowed: false });
+                return Ok(Value {
+                    ty: Ty::Int,
+                    code,
+                    borrowed: false,
+                });
             }
             "pop" | "truncate" => {
                 let arity = if name == "pop" { 1 } else { 2 };
@@ -1396,7 +1405,10 @@ fn seq_report() {
 "#;
 
 pub fn generate(
-    modules: &[Module], root: &str, seq_layout: bool, mut witnesses: Option<&mut Vec<serde_json::Value>>,
+    modules: &[Module],
+    root: &str,
+    seq_layout: bool,
+    mut witnesses: Option<&mut Vec<serde_json::Value>>,
 ) -> Result<String, String> {
     let mut names = HashSet::new();
     let mut functions = HashMap::<String, Vec<String>>::new();
@@ -1596,7 +1608,9 @@ pub fn generate(
     if seq_layout {
         out.push_str(SEQ_REPORT);
         out.push_str(&report);
-        out.push_str("}\nfn main() { if std::env::args_os().skip(1).eq([\"--ral-seq-layout-v1\"]) { return seq_report(); } ");
+        out.push_str(
+            "}\nfn main() { if std::env::args_os().skip(1).eq([\"--ral-seq-layout-v1\"]) { return seq_report(); } ",
+        );
     } else {
         out.push_str("fn main() { ");
     }

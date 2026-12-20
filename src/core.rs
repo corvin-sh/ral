@@ -104,7 +104,10 @@ fn json_string(s: &str) -> String {
 /// Emits generated `src/main.rs`; caller writes `host_source()` as `src/host.rs`.
 /// The closure receipt is created once without overwriting existing evidence.
 pub fn compile(
-    source_path: &Path, evidence_dir: &Path, seq_layout: bool, witnesses: Option<&mut Vec<serde_json::Value>>,
+    source_path: &Path,
+    evidence_dir: &Path,
+    seq_layout: bool,
+    witnesses: Option<&mut Vec<serde_json::Value>>,
 ) -> Result<String, String> {
     let full = source_path
         .canonicalize()
@@ -142,7 +145,9 @@ pub fn compile(
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("core closure evidence write: {e}"))?;
     let mut out = if seq_layout {
-        String::from("mod host {\n    include!(\"host.rs\");\n    pub(super) const SEQ_BUDGET: usize = MAX_BUFFER;\n}\n")
+        String::from(
+            "mod host {\n    include!(\"host.rs\");\n    pub(super) const SEQ_BUDGET: usize = MAX_BUFFER;\n}\n",
+        )
     } else {
         String::from("mod host;\n")
     };
