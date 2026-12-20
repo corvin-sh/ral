@@ -1,0 +1,7 @@
+type Huge = Int[-9223372036854775807, 9223372036854775807];
+type Doubles = Seq[Huge, 3];
+// The nominal result range is large, but valid symbolic inputs have an
+// overflowing second prefix. No single sampled final value can prove safety.
+fn Unproved(xs: Doubles) -> Huge {
+    fold[Huge](xs)
+}

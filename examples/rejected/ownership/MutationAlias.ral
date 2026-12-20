@@ -1,0 +1,13 @@
+module MutationAlias;
+
+fn consume(items: &mut Seq[Int]) -> Int {
+    return pop[Int](items);
+}
+
+pub fn main() -> Int {
+    let items: Seq[Int] = seq[Int](1);
+    append_to[Int](&mut items,7);
+    // The target loan must still be live when evaluating the item.
+    append_to[Int](&mut items,consume(&mut items));
+    return 0;
+}

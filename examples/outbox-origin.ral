@@ -1,0 +1,28 @@
+// Producer may publish both rows, but target-only consumers cannot claim its source outbox.
+type Units = Int[0, 100];
+table Orders {
+    stock: Units;
+    permit read role 1;
+    permit write role 1;
+    permit read role 2;
+    permit write role 2;
+    transition reserve(q: Units) {
+        require enough: row.stock >= q;
+        set stock = row.stock - q;
+    }
+}
+table Dispatch {
+    published: Units;
+    permit read role 2;
+    permit write role 2;
+}
+keyed transaction publish(order: Orders, dispatch: Dispatch)(q: Units) {
+    require capacity: dispatch.published + q <= 100;
+    set dispatch.published = dispatch.published + q;
+}
+queue Incoming {
+    message: Units;
+    version 1;
+    attempts 3;
+    effect Orders.reserve;
+}

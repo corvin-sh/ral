@@ -1,0 +1,18 @@
+# Build outputs
+/target
+/build
+*.build/
+*.check-*/
+.ral/
+/verification
+__pycache__/
+*.pyc
+
+# Runtime state
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# OS
+.DS_Store

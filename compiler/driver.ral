@@ -1,0 +1,364 @@
+module Driver;
+import "compiler/ast.ral";
+import "compiler/parser.ral";
+import "compiler/verify.ral";
+import "compiler/codegen.ral";
+import "compiler/loweringvalidation.ral";
+import "compiler/scalarcertificate.ral";
+import "compiler/coreparser.ral";
+import "compiler/sequenceproof.ral";
+import "compiler/coreloader.ral";
+import "compiler/assets.ral";
+import "compiler/paths.ral";
+import "stdlib/buffers.ral";
+import "stdlib/encoding.ral";
+import "stdlib/numbers.ral";
+
+// All mutable paths below are OUTPUT_ROOT-relative. The SOURCE_ROOT is read
+// only; source.ral is a create-new snapshot before a compiler consumes it.
+fn add(out: &mut Bytes, text: &Bytes) -> Int { return Buffers.append(&mut out,text); }
+fn quoted(out: &mut Bytes, text: &Bytes) -> Int {
+    let value: Bytes = Buffers.quote_json(text,length(text)*6+2);
+    return add(&mut out,&value);
+}
+fn decimal(out: &mut Bytes, value: Int) -> Int {
+    let number: Bytes = Numbers.format_i64(value,21);
+    return add(&mut out,&number);
+}
+fn full(directory: &Bytes, file: &Bytes) -> Bytes { return Paths.join(directory,file); }
+fn save(directory: &Bytes, file: &Bytes, content: &Bytes) -> Int {
+    let path: Bytes = full(directory,file);
+    return host_write_new(&path,content);
+}
+fn fresh(directory: &Bytes) -> Int {
+    let parent: Bytes = Paths.parent(directory);
+    if length(parent) != 0 { host_mkdir_parents(&parent); } else {}
+    return host_mkdir_new(directory);
+}
+fn diagnose(prefix: &Bytes, detail: &Bytes) -> Bytes {
+    let out: Bytes = bytes(length(prefix)+length(detail)+4);
+    add(&mut out,prefix); add(&mut out,detail);
+    return out;
+}
+fn checked(result: Process, kind: &Bytes) -> Result[Int,Bytes] {
+    if result.status == 0 { return ok[Int,Bytes](0); } else {}
+    let out: Bytes = bytes(length(kind)+length(result.stderr)+90);
+    add(&mut out,kind); add(&mut out," failed (exit "); decimal(&mut out,result.status);
+    add(&mut out,"):\n"); add(&mut out,&result.stderr);
+    return err[Int,Bytes](out);
+}
+fn proof(directory: &Bytes) -> Result[Int,Bytes] {
+    let argv: Seq[Bytes] = seq[Bytes](2);
+    append_to[Bytes](&mut argv,"--build-dir");
+    let absolute: Bytes = Paths.join(&host_output_root(),directory);
+    let script: Bytes = Paths.join(&host_source_root(),"proofs/certify.py");
+    let invocation: Bytes = bytes((length(absolute)+length(script))*6+256);
+    add(&mut invocation,"{\"tool\":\"proof-certify\",\"program\":\"python3\",\"script\":");
+    quoted(&mut invocation,&script);
+    add(&mut invocation,",\"arguments\":[\"--build-dir\",");
+    quoted(&mut invocation,&absolute);
+    add(&mut invocation,"]}\n");
+    save(directory,"proof-certify-invocation.json",&invocation);
+    append_to[Bytes](&mut argv,absolute);
+    let process: Process = host_run("proof-certify",&argv,600000,8388608);
+    save(directory,"proof-certify.stdout",&process.stdout);
+    save(directory,"proof-certify.stderr",&process.stderr);
+    let receipt: Bytes = bytes(128);
+    add(&mut receipt,"{\"status\":"); decimal(&mut receipt,process.status);
+    add(&mut receipt,",\"stdout\":\"proof-certify.stdout\",\"stderr\":\"proof-certify.stderr\"}\n");
+    save(directory,"proof-certify-result.json",&receipt);
+    if process.status != 0 {
+        let failure: Bytes = diagnose("program-specific scalar certificate failed; see scalar-certificate-proof/manifest.json: ",&process.stderr);
+        return err[Int,Bytes](failure);
+    } else {}
+    return ok[Int,Bytes](0);
+}
+fn cargo(directory: &Bytes, build: Bool, core: Bool) -> Result[Int,Bytes] {
+    let argv: Seq[Bytes] = seq[Bytes](6);
+    if build { append_to[Bytes](&mut argv,"build"); append_to[Bytes](&mut argv,"--release"); }
+    else { append_to[Bytes](&mut argv,"check"); }
+    append_to[Bytes](&mut argv,"--manifest-path");
+    let manifest: Bytes = full(directory,"Cargo.toml");
+    append_to[Bytes](&mut argv,manifest);
+    append_to[Bytes](&mut argv,"--target-dir");
+    let target: Bytes = full(directory,"target");
+    append_to[Bytes](&mut argv,target);
+    let invocation: Bytes = bytes(2048+(length(directory)+length(host_output_root()))*12);
+    if core {
+        add(&mut invocation,"{\"program\":\"cargo\",\"operation\":");
+        if build { quoted(&mut invocation,"build"); } else { quoted(&mut invocation,"check"); }
+        add(&mut invocation,",\"release\":");
+        if build { add(&mut invocation,"true"); } else { add(&mut invocation,"false"); }
+        add(&mut invocation,",\"manifest\":");
+        let absolute_manifest: Bytes = Paths.join(&host_output_root(),&full(directory,"Cargo.toml"));
+        quoted(&mut invocation,&absolute_manifest);
+        add(&mut invocation,",\"target_dir\":");
+        let absolute_target: Bytes = Paths.join(&host_output_root(),&full(directory,"target"));
+        quoted(&mut invocation,&absolute_target);
+        add(&mut invocation,",\"completed\":false,\"scope\":\"Rust backend performs a secondary native type/ownership check after the RAL core frontend\"}\n");
+        save(directory,"backend-invocation.json",&invocation);
+    } else {
+        add(&mut invocation,"{\"program\":\"cargo\",\"arguments\":[\"build\",\"--release\",\"--manifest-path\",");
+        let actual_manifest: Bytes = full(directory,"Cargo.toml");
+        quoted(&mut invocation,&actual_manifest);
+        add(&mut invocation,",\"--target-dir\",");
+        let actual_target: Bytes = full(directory,"target");
+        quoted(&mut invocation,&actual_target);
+        add(&mut invocation,"],\"cwd\":");
+        let cwd: Bytes = host_output_root();
+        quoted(&mut invocation,&cwd);
+        add(&mut invocation,"}\n");
+        save(directory,"cargo-invocation.json",&invocation);
+    }
+    let result: Process = host_run("cargo",&argv,600000,16777216);
+    save(directory,"cargo.stdout",&result.stdout);
+    save(directory,"cargo.stderr",&result.stderr);
+    let receipt: Bytes = bytes(256);
+    add(&mut receipt,"{\"completed\":true,\"passed\":");
+    if result.status == 0 { add(&mut receipt,"true"); } else { add(&mut receipt,"false"); }
+    add(&mut receipt,",\"exit\":"); decimal(&mut receipt,result.status);
+    add(&mut receipt,",\"stdout\":\"cargo.stdout\",\"stderr\":\"cargo.stderr\"}\n");
+    if core { save(directory,"backend-result.json",&receipt); }
+    else { save(directory,"cargo-result.json",&receipt); }
+    if core { return checked(result,"core Rust backend"); } else {}
+    return checked(result,"native build");
+}
+fn success(display: &Bytes, output: &Bytes, directory: &Bytes, build: Bool, core: Bool) -> Int {
+    let message: Bytes = bytes(length(display)+length(output)+length(directory)+length(host_output_root())+80);
+    if build {
+        add(&mut message,"built "); add(&mut message,output);
+        if core { add(&mut message," (source and core evidence: "); }
+        else { add(&mut message," (source and proofs: "); }
+        let absolute: Bytes = Paths.join(&host_output_root(),directory);
+        add(&mut message,&absolute); add(&mut message,")\n");
+    } else { add(&mut message,"checked "); add(&mut message,display); add(&mut message,"\n"); }
+    write(&message);
+    return 0;
+}
+fn api_artifacts(program: &Ast.Program, directory: &Bytes, display: &Bytes, output: &Bytes, build: Bool, validate: Bool, certify: Bool, original: &Bytes, admitted: &Bytes) -> Result[Int,Bytes] {
+    if validate {
+        save(directory,"validated-main.rs",admitted);
+        if certify {
+            match ScalarCertificate.reify(program,original,admitted) {
+                Result.Err(reason) => { return err[Int,Bytes](reason); },
+                Result.Ok(lean) => { save(directory,"scalar-certificate.lean",&lean); }
+            }
+            Assets.copy_proof(directory);
+        } else {
+            save(directory,"lowering-validation.txt","Exact generated Rust compilation unit matches the independent restricted scalar template. This is structural translation validation; canonical template, Rust syntax/semantics, rustc, runtime, SQLite, VC generator and Z3 remain trusted. No native refinement is claimed.\n");
+        }
+    } else {}
+    if build {
+        let src: Bytes = full(directory,"src"); host_mkdir_new(&src);
+        save(directory,"src/main.rs",admitted);
+    } else {}
+    if certify {
+        match proof(directory) {
+            Result.Err(reason) => { return err[Int,Bytes](reason); },
+            Result.Ok(_) => {}
+        }
+    } else {}
+    if !build { return ok[Int,Bytes](success(display,output,directory,false,false)); } else {}
+    Assets.copy_runtime(directory);
+    save(directory,"Cargo.toml","[package]\nname = \"ral-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"runtime\"]\nresolver = \"2\"\n\n[dependencies]\nral-runtime = { path = \"runtime\" }\n\n[profile.release]\noverflow-checks = true\n");
+    match cargo(directory,true,false) {
+        Result.Err(reason) => { return err[Int,Bytes](reason); },
+        Result.Ok(_) => {}
+    }
+    let native: Bytes = full(directory,"target/release/ral-app");
+    host_install_executable(&native,output);
+    return ok[Int,Bytes](success(display,output,directory,true,false));
+}
+fn api_generated(program: &Ast.Program, directory: &Bytes, display: &Bytes, output: &Bytes, build: Bool, validate: Bool, certify: Bool, generated: &Bytes) -> Result[Int,Bytes] {
+    if validate {
+        match LoweringValidation.validate(program,generated) {
+            Result.Err(reason) => { return err[Int,Bytes](reason); },
+            Result.Ok(_) => {}
+        }
+    } else {}
+    if certify {
+        let original: Bytes = host_read_output(&full(directory,"source.ral"),16777216);
+        let admitted: Bytes = ScalarCertificate.attach_source(generated,&original,length(generated)+length(original)*4+128);
+        return api_artifacts(program,directory,display,output,build,validate,true,&original,&admitted);
+    } else {}
+    return api_artifacts(program,directory,display,output,build,validate,false,"",generated);
+}
+fn api_verified(program: &Ast.Program, directory: &Bytes, display: &Bytes, output: &Bytes, build: Bool, validate: Bool, certify: Bool) -> Result[Int,Bytes] {
+    if !build && !validate { return ok[Int,Bytes](success(display,output,directory,false,false)); } else {}
+    match Codegen.generate(program) {
+        Result.Err(reason) => { return err[Int,Bytes](reason); },
+        Result.Ok(generated) => { return api_generated(program,directory,display,output,build,validate,certify,&generated); }
+    }
+}
+fn api(source: Bytes, directory: &Bytes, display: &Bytes, output: &Bytes, build: Bool, validate: Bool, certify: Bool, typed: Bool) -> Result[Int,Bytes] {
+    match Parser.parse(source) {
+        Result.Err(reason) => { return err[Int,Bytes](reason); },
+        Result.Ok(program) => {
+            let proofs: Bytes = full(directory,"proofs");
+            let message: Bytes = bytes(length(directory)+length(host_output_root())+48);
+            add(&mut message,"verification receipts: ");
+            let absolute: Bytes = Paths.join(&host_output_root(),&proofs);
+            add(&mut message,&absolute); add(&mut message,"\n");
+            host_stderr(&message);
+            match Verify.check(&program,&proofs,typed) {
+                Result.Err(reason) => { return err[Int,Bytes](reason); },
+                Result.Ok(_) => { return api_verified(&program,directory,display,output,build,validate,certify); }
+            }
+        }
+    }
+}
+fn closure(directory: &Bytes, emission: &CoreLoader.Emission, initial_hash: &Bytes) -> Result[Int,Bytes] {
+    if !equal(&emission.source_sha256,initial_hash) {
+        return err[Int,Bytes]("core root source changed during compilation or is absent from the captured closure");
+    } else {}
+    let host: Bytes = Assets.host();
+    let host_hash: Bytes = Encoding.hex(&sha256(&host));
+    let generated_hash: Bytes = Encoding.hex(&sha256(&emission.rust));
+    let producer: Bytes = host_self_path();
+    let producer_hash: Bytes = Encoding.hex(&host_self_sha256());
+    let src: Bytes = full(directory,"src"); host_mkdir_new(&src);
+    save(directory,"src/main.rs",&emission.rust);
+    save(directory,"src/host.rs",&host);
+    save(directory,"Cargo.toml","[package]\nname = \"ral-core-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nlibc = \"=0.2.191\"\nring = \"=0.17.14\"\n\n[profile.release]\noverflow-checks = true\n");
+    let receipt: Bytes = bytes(length(emission.sources)+length(producer)*6+4096);
+    add(&mut receipt,"{\"compiler_stage\":\"ral\",\"producer_kind\":\"ral-self-hosted\",\"producer_executable\":");
+    quoted(&mut receipt,&producer);
+    add(&mut receipt,",\"producer_sha256\":"); quoted(&mut receipt,&producer_hash);
+    add(&mut receipt,",\"source_sha256\":"); quoted(&mut receipt,initial_hash);
+    add(&mut receipt,",\"sources\":"); add(&mut receipt,&emission.sources);
+    add(&mut receipt,",\"generated\":{\"src/main.rs\":"); quoted(&mut receipt,&generated_hash);
+    add(&mut receipt,",\"src/host.rs\":"); quoted(&mut receipt,&host_hash);
+    add(&mut receipt,"},\"host_source_sha256\":"); quoted(&mut receipt,&host_hash);
+    add(&mut receipt,",\"native_dependencies\":{\"libc\":\"0.2.191\",\"ring\":\"0.17.14\"},\"scope\":\"Captured RAL module closure and generated Rust/host bytes; not a compiler soundness or native refinement proof\"}\n");
+    save(directory,"compiler-closure.json",&receipt);
+    return ok[Int,Bytes](0);
+}
+fn core_compiled(source_relative: &Bytes, directory: &Bytes, output: &Bytes, build: Bool, initial_hash: &Bytes, proof_native: Bool) -> Result[Int,Bytes] {
+    match CoreLoader.compile(source_relative,directory,proof_native) {
+        Result.Err(reason) => { return err[Int,Bytes](reason); },
+        Result.Ok(emission) => {
+            match closure(directory,&emission,initial_hash) {
+                Result.Err(reason) => { return err[Int,Bytes](reason); },
+                Result.Ok(_) => {}
+            }
+        }
+    }
+    match cargo(directory,build,true) {
+        Result.Err(reason) => { return err[Int,Bytes](reason); },
+        Result.Ok(_) => {}
+    }
+    if build {
+        let native: Bytes = full(directory,"target/release/ral-core-app");
+        host_install_executable(&native,output);
+    } else {}
+    return ok[Int,Bytes](0);
+}
+fn core_receipt(directory: &Bytes, passed: Bool, reason: &Bytes) -> Int {
+    let receipt: Bytes = bytes(length(reason)*6+384);
+    add(&mut receipt,"{\"passed\":");
+    if passed { add(&mut receipt,"true,\"error\":null"); }
+    else { add(&mut receipt,"false,\"error\":"); quoted(&mut receipt,reason); }
+    add(&mut receipt,",\"compiler_stage\":\"ral\",\"producer_kind\":\"ral-self-hosted\",\"scope\":\"Executable core frontend plus Rust backend verification, not --certify-scalar or full native refinement\"}\n");
+    return save(directory,"core-result.json",&receipt);
+}
+fn core(source_relative: &Bytes, directory: &Bytes, display: &Bytes, output: &Bytes, build: Bool, initial_hash: &Bytes, proof_native: Bool) -> Result[Int,Bytes] {
+    let message: Bytes = bytes(length(directory)+length(host_output_root())+48);
+    add(&mut message,"core verification receipts: ");
+    let absolute: Bytes = Paths.join(&host_output_root(),directory);
+    add(&mut message,&absolute); add(&mut message,"\n"); host_stderr(&message);
+    match core_compiled(source_relative,directory,output,build,initial_hash,proof_native) {
+        Result.Err(reason) => { core_receipt(directory,false,&reason); return err[Int,Bytes](reason); },
+        Result.Ok(status) => { core_receipt(directory,true,""); success(display,output,directory,build,true); return ok[Int,Bytes](status); }
+    }
+}
+
+pub fn execute() -> Result[Int,Bytes] {
+    let count: Int = arg_count();
+    if count == 2 {
+        let option: Bytes = arg(1,4096);
+        if equal(&option,"--help") || equal(&option,"-h") {
+            write("ralc emit-sequence SOURCE COPY FIND -o NEW_DIR\nGenerate Lean modules for canonical Core copy/search syntax only; not a check or build.\n");
+            write("ralc check SOURCE [--validate-lowering | --certify-scalar | --typed-evidence | --proof-native]\nralc build SOURCE -o BINARY [--validate-lowering | --certify-scalar | --typed-evidence | --proof-native]\nAPI programs require z3; native API build also requires cargo and a C toolchain/system SQLite.\n--typed-evidence exports integer range, closed enum and Bool API obligations to proofs/typed-vc.json.\nExecutable core modules use the Rust backend for check/build and preserve a separate host/source closure receipt.\n--proof-native is Core-only and emits sequential append_to/set_at/push_to calls with site markers and data-only call/write effect markers; it does not prove native refinement.\nBuild preserves BINARY.build and refuses an existing build directory.\nThe scalar certificate checks only the API profile's acyclic Bool/i64/closed-enum pure-call/contract source/target operational relation; rustc, runtime and SQLite remain trusted.\n");
+            return ok[Int,Bytes](0);
+        } else {}
+    } else {}
+    if count >= 2 && equal(&arg(1,4096),"emit-sequence") {
+        if count != 7 || !equal(&arg(5,4096),"-o") {
+            return err[Int,Bytes]("usage: ralc emit-sequence SOURCE COPY FIND -o NEW_DIR");
+        }
+        match Paths.relative(&arg(2,4096),&host_source_root()) {
+            Result.Err(problem) => { return err[Int,Bytes](problem); },
+            Result.Ok(input) => {
+                match Paths.relative(&arg(6,4096),&host_output_root()) {
+                    Result.Err(problem) => { return err[Int,Bytes](problem); },
+                    Result.Ok(folder) => {
+                        return SequenceProof.generate(host_read(&input,16777216),&arg(3,4096),&arg(4,4096),&folder);
+                    }
+                }
+            }
+        }
+    }
+    let usage: Bytes = "usage: ralc check SOURCE [--validate-lowering | --certify-scalar | --typed-evidence | --proof-native] | ralc build SOURCE -o BINARY [--validate-lowering | --certify-scalar | --typed-evidence | --proof-native]";
+    if count < 3 || count > 6 { return err[Int,Bytes](usage); } else {}
+    let command: Bytes = arg(1,4096);
+    let build: Bool = equal(&command,"build");
+    if !build && !equal(&command,"check") { return err[Int,Bytes](usage); } else {}
+    let flag: Bool = (build && count == 6) || (!build && count == 4);
+    if (!build && count != 3 && count != 4) || (build && count != 5 && count != 6) {
+        return err[Int,Bytes](usage);
+    } else {}
+    let output: Bytes = "";
+    if build {
+        let marker: Bytes = arg(3,4096);
+        if !equal(&marker,"-o") { return err[Int,Bytes](usage); } else {}
+        output = arg(4,4096);
+    } else {}
+    let validate: Bool = false;
+    let certify: Bool = false;
+    let typed: Bool = false;
+    let proof_native: Bool = false;
+    if flag {
+        let trailing: Bytes = arg(count-1,4096);
+        if equal(&trailing,"--certify-scalar") { certify = true; validate = true; }
+        else if equal(&trailing,"--validate-lowering") { validate = true; }
+        else if equal(&trailing,"--typed-evidence") { typed = true; }
+        else if equal(&trailing,"--proof-native") { proof_native = true; }
+        else { return err[Int,Bytes](usage); }
+    } else {}
+    let source_name: Bytes = arg(2,4096);
+    let source_root: Bytes = host_source_root();
+    let source_relative: Bytes = "";
+    match Paths.relative(&source_name,&source_root) {
+        Result.Err(reason) => { return err[Int,Bytes](reason); },
+        Result.Ok(path) => { source_relative = path; }
+    }
+    let canonical_source: Bytes = host_source_path(&source_relative);
+    let source: Bytes = host_read(&source_relative,16777216);
+    let is_core: Bool = CoreParser.is_source(&source);
+    if is_core && typed { return err[Int,Bytes]("--typed-evidence requires an API program"); } else {}
+    if is_core && validate { return err[Int,Bytes]("scalar lowering certificates do not cover executable core modules"); } else {}
+    if !is_core && proof_native { return err[Int,Bytes]("--proof-native requires an executable core module"); } else {}
+    let output_root: Bytes = host_output_root();
+    let directory: Bytes = "";
+    let destination: Bytes = "";
+    if build {
+        match Paths.relative(&output,&output_root) {
+            Result.Err(reason) => { return err[Int,Bytes](reason); },
+            Result.Ok(path) => { destination = path; }
+        }
+        directory = Paths.suffix(&destination,".build");
+    } else {
+        match Paths.relative(&canonical_source,&output_root) {
+            Result.Err(_) => { return err[Int,Bytes]("check source is outside the granted output root; cannot create adjacent proof/build receipts"); },
+            Result.Ok(path) => { directory = Paths.suffix(&path,".check-"); }
+        }
+        directory = Paths.suffix(&directory,&host_stamp());
+    }
+    fresh(&directory);
+    save(&directory,"source.ral",&source);
+    if is_core {
+        let source_hash: Bytes = Encoding.hex(&sha256(&source));
+        return core(&source_relative,&directory,&source_name,&destination,build,&source_hash,proof_native);
+    } else {}
+    return api(source,&directory,&source_name,&destination,build,validate,certify,typed);
+}

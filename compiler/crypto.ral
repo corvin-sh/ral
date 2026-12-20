@@ -1,0 +1,385 @@
+module Crypto;
+import "compiler/ast.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+// Classes are public bytes (1), operator-owned secret bytes (2), and Bool (3).
+pub record Checked { class: Int; max: Int; }
+record NodeResult { checked: Checked; rust: Bytes; }
+record Frame { index: Int; depth: Int; finish: Bool; }
+
+fn message(line: Int, detail: &Bytes) -> Bytes {
+    let out: Bytes = bytes(8192);
+    Buffers.append(&mut out, "line ");
+    let number: Bytes = Numbers.format_i64(line, 20);
+    Buffers.append(&mut out, &number);
+    Buffers.append(&mut out, ": ");
+    Buffers.append(&mut out, detail);
+    return out;
+}
+fn named(program: &Ast.Program, span: &Ast.Span) -> Bytes {
+    return Ast.text(program, span, length(program.source));
+}
+fn same(program: &Ast.Program, span: &Ast.Span, text: &Bytes) -> Bool {
+    let spelled: Bytes = Ast.text(program,span,length(program.source));
+    return equal(&spelled,text);
+}
+fn bounded_type(program: &Ast.Program, name: &Ast.Span, secret: Bool) -> Result[Int,Bytes] {
+    for index in 0..length(program.types) {
+        if same(program,&at(program.types,index).name,&named(program,name)) {
+            match at(program.types,index).shape {
+                Ast.TypeShape.Bytes(bound) => {
+                    if !secret && bound.max_bytes >= 1 && bound.max_bytes <= 4096 { return ok[Int,Bytes](bound.max_bytes); }
+                },
+                Ast.TypeShape.Secret(bound) => {
+                    if secret && bound.max_bytes >= 1 && bound.max_bytes <= 4096 { return ok[Int,Bytes](bound.max_bytes); }
+                },
+                Ast.TypeShape.Range(shape) => {}, Ast.TypeShape.Decimal(shape) => {},
+                Ast.TypeShape.BigInt(bits) => {}, Ast.TypeShape.Text(bound) => {},
+                Ast.TypeShape.Enum(cases) => {}, Ast.TypeShape.Option(item) => {},
+                Ast.TypeShape.Result(shape) => {}, Ast.TypeShape.Record(shape) => {},
+                Ast.TypeShape.Collection(shape) => {}, Ast.TypeShape.Variant(cases) => {}
+            }
+            let out: Bytes = bytes(8192);
+            Buffers.append(&mut out,"crypto type ");
+            let label: Bytes = named(program,name);
+            Buffers.append(&mut out,&label);
+            if secret { Buffers.append(&mut out," must be bounded Secret"); }
+            else { Buffers.append(&mut out," must be bounded Bytes"); }
+            return err[Int,Bytes](out);
+        }
+    }
+    let out: Bytes = bytes(8192);
+    Buffers.append(&mut out,"unknown crypto type ");
+    let label: Bytes = named(program,name);
+    Buffers.append(&mut out,&label);
+    return err[Int,Bytes](out);
+}
+fn checked_class(value: Checked, class: Int, line: Int) -> Result[Int,Bytes] {
+    if value.class != class {
+        return err[Int,Bytes](message(line,"secret/public classification mismatch in crypto operation"));
+    }
+    return ok[Int,Bytes](value.max);
+}
+fn class_max(value: Checked, class: Int, line: Int) -> Result[Int,Bytes] {
+    return checked_class(value,class,line);
+}
+fn rust_number(number: Int) -> Bytes { return Numbers.format_i64(number,20); }
+fn append_argument(out: &mut Bytes, parts: &Seq[NodeResult], node: Int) -> Int {
+    Buffers.append(&mut out,"&(");
+    Buffers.append(&mut out,&at(parts,node).rust);
+    Buffers.append(&mut out,")");
+    return length(out);
+}
+fn argument(parts: &Seq[NodeResult], node: Int) -> Checked {
+    return Checked {class:at(parts,node).checked.class,max:at(parts,node).checked.max};
+}
+fn arity(program: &Ast.Program, node: Int, expected: Int) -> Result[Int,Bytes] {
+    if length(at(program.crypto_nodes,node).args) == expected { return ok[Int,Bytes](0); }
+    let out: Bytes = bytes(8192);
+    let name: Bytes = named(program,&at(program.crypto_nodes,node).op);
+    Buffers.append(&mut out,&name);
+    Buffers.append(&mut out," requires ");
+    let n: Bytes = rust_number(expected);
+    Buffers.append(&mut out,&n);
+    Buffers.append(&mut out," operands");
+    return err[Int,Bytes](message(at(program.crypto_nodes,node).line,&out));
+}
+fn plain_identifier(program: &Ast.Program, node: Int) -> Bool {
+    if length(at(program.crypto_nodes,node).args) != 0 || at(program.crypto_nodes,node).op.length == 0 { return false; }
+    for i in 0..at(program.crypto_nodes,node).op.length {
+        let b: Int = get(program.source,at(program.crypto_nodes,node).op.start+i);
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95) { return false; }
+    }
+    return true;
+}
+fn literal(program: &Ast.Program, node: Int) -> Bytes {
+    return named(program,&at(program.crypto_nodes,node).op);
+}
+fn key(program: &Ast.Program, parts: &Seq[NodeResult], node: Int) -> Result[Int,Bytes] {
+    if !same(program,&at(program.crypto_nodes,node).op,"secret") {
+        return err[Int,Bytes](message(at(program.crypto_nodes,node).line,"cryptographic key must be an operator-provisioned secret reference"));
+    }
+    return class_max(argument(parts,node),2,at(program.crypto_nodes,node).line);
+}
+fn random_size(input: &Bytes, line: Int) -> Result[Int,Bytes] {
+    let start: Int = 0;
+    if length(input)>0 && get(input,0)==43 {start=1;}
+    if start==length(input) {return err[Int,Bytes](message(line,"random length must be numeric"));}
+    let value: Int = 0;
+    let first: Int = length(input);
+    for i in 0..length(input)-start {
+        let digit: Int = get(input,start+i);
+        if digit<48 || digit>57 {return err[Int,Bytes](message(line,"random length must be numeric"));}
+        if first==length(input) && digit!=48 {first=start+i;}
+        if value<=4096 {value=value*10+digit-48;}
+    }
+    let significant: Int = length(input)-first;
+    if significant>20 {return err[Int,Bytes](message(line,"random length must be numeric"));}
+    if significant==20 {
+        let maximum: Bytes = "18446744073709551615";
+        for i in 0..20 {
+            let digit: Int = get(input,first+i);
+            let bound: Int = get(maximum,i);
+            if digit>bound {return err[Int,Bytes](message(line,"random length must be numeric"));}
+            if digit<bound {break;}
+        }
+    }
+    if value<1 || value>4096 {return err[Int,Bytes](message(line,"random length must be 1..4096"));}
+    return ok[Int,Bytes](value);
+}
+fn evaluate(program: &Ast.Program, decl: &Ast.CryptoDecl, root: &Ast.CryptoId, depth: Int) -> Result[NodeResult,Bytes] {
+    let count: Int = length(program.crypto_nodes);
+    if root.index < 0 || root.index >= count { return err[NodeResult,Bytes]("invalid crypto expression index"); }
+    let parts: Seq[NodeResult] = seq[NodeResult](count);
+    for n in 0..count { append_to[NodeResult](&mut parts,NodeResult { checked: Checked {class:0,max:0}, rust: bytes(0) }); }
+    let work: Seq[Frame] = seq[Frame](count*66+2);
+    append_to[Frame](&mut work,Frame {index:root.index,depth:depth,finish:false});
+    loop count*66+2 {
+        if length(work)==0 {break;}
+        let frame: Frame = pop[Frame](&mut work);
+        let id: Int = frame.index;
+        let nesting: Int = frame.depth;
+        let finish: Bool = frame.finish;
+        let line: Int = at(program.crypto_nodes,id).line;
+        if nesting > 32 { return err[NodeResult,Bytes](message(line,"crypto expression nesting exceeds 32")); }
+        let op: Bytes = literal(program,id);
+        let argc: Int = length(at(program.crypto_nodes,id).args);
+        if !finish {
+            append_to[Frame](&mut work,Frame {index:id,depth:nesting,finish:true});
+            if !equal(&op,"secret") && !equal(&op,"random") {
+                for child in 0..argc {
+                    let child_id: Int = at(at(program.crypto_nodes,id).args,argc-child-1).index;
+                    if child_id < 0 || child_id >= count { return err[NodeResult,Bytes]("invalid crypto operand index"); }
+                    append_to[Frame](&mut work,Frame {index:child_id,depth:nesting+1,finish:false});
+                }
+            }
+        } else {
+            let checked: Checked = Checked {class:0,max:0};
+            let capacity: Int = 256+length(op)*4;
+            for child in 0..argc {
+                let operand: Int = at(at(program.crypto_nodes,id).args,child).index;
+                if operand<0 || operand>=count {return err[NodeResult,Bytes]("invalid crypto operand index");}
+                capacity=capacity+length(at(parts,operand).rust)*2+at(program.crypto_nodes,operand).op.length*4;
+            }
+            let rust: Bytes = bytes(capacity);
+            if equal(&op,"secret") {
+                match arity(program,id,2) { Result.Ok(value) => {}, Result.Err(problem) => { return err[NodeResult,Bytes](problem); } }
+                let ty: Int = at(at(program.crypto_nodes,id).args,0).index;
+                let name: Int = at(at(program.crypto_nodes,id).args,1).index;
+                if ty < 0 || ty >= count || name < 0 || name >= count || length(at(program.crypto_nodes,ty).args) != 0 || !plain_identifier(program,name) {
+                    return err[NodeResult,Bytes](message(line,"operator secret requires literal Secret type and name"));
+                }
+                match bounded_type(program,&at(program.crypto_nodes,ty).op,true) {
+                    Result.Ok(n) => { checked = Checked {class:2,max:n}; },
+                    Result.Err(problem) => { return err[NodeResult,Bytes](problem); }
+                }
+                Buffers.append(&mut rust,"ctx.secret(");
+                let label: Bytes = literal(program,name);
+                let quoted: Bytes = Buffers.quote_rust(&label,8192);
+                Buffers.append(&mut rust,&quoted);
+                Buffers.append(&mut rust,", ");
+                let size: Bytes = rust_number(checked.max);
+                Buffers.append(&mut rust,&size);
+                Buffers.append(&mut rust,")?");
+            } else if equal(&op,"random") {
+                match arity(program,id,1) { Result.Ok(value) => {}, Result.Err(problem) => { return err[NodeResult,Bytes](problem); } }
+                let child: Int = at(at(program.crypto_nodes,id).args,0).index;
+                if child < 0 || child >= count || length(at(program.crypto_nodes,child).args) != 0 {
+                    return err[NodeResult,Bytes](message(line,"random length must be a literal"));
+                }
+                let digits: Bytes = literal(program,child);
+                let n: Int = 0;
+                match random_size(&digits,line) {
+                    Result.Ok(value) => {n=value;},
+                    Result.Err(problem) => {return err[NodeResult,Bytes](problem);}
+                }
+                checked = Checked {class:2,max:n};
+                Buffers.append(&mut rust,"ctx.random(");
+                Buffers.append(&mut rust,&digits);
+                Buffers.append(&mut rust,")?");
+            } else if equal(&op,"sha256") || equal(&op,"password_hash") {
+                match arity(program,id,1) { Result.Ok(value) => {}, Result.Err(problem) => { return err[NodeResult,Bytes](problem); } }
+                let child: Int = at(at(program.crypto_nodes,id).args,0).index;
+                let data: Checked = argument(&parts,child);
+                if equal(&op,"sha256") {
+                    if data.class == 3 { return err[NodeResult,Bytes](message(line,"hash requires bounded bytes")); }
+                    checked = Checked {class:1,max:32};
+                    if data.class == 2 { Buffers.append(&mut rust,"ctx.hash_secret("); }
+                    else { Buffers.append(&mut rust,"ctx.hash("); }
+                } else {
+                    match class_max(data,2,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    checked = Checked {class:1,max:48};
+                    Buffers.append(&mut rust,"ctx.password_hash(");
+                }
+                append_argument(&mut rust,&parts,child);
+                if equal(&op,"password_hash") { Buffers.append(&mut rust,")?"); }
+                else { Buffers.append(&mut rust,")"); }
+            } else if equal(&op,"mac") || equal(&op,"sign") || equal(&op,"password_verify") || equal(&op,"secret_equal") {
+                match arity(program,id,2) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                let first: Int = at(at(program.crypto_nodes,id).args,0).index;
+                let second: Int = at(at(program.crypto_nodes,id).args,1).index;
+                if equal(&op,"mac") || equal(&op,"sign") {
+                    match key(program,&parts,first) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    match class_max(argument(&parts,second),1,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    checked = Checked {class:1,max:32};
+                    if equal(&op,"sign") { checked = Checked {class:1,max:64}; }
+                } else if equal(&op,"password_verify") {
+                    match class_max(argument(&parts,first),2,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    match class_max(argument(&parts,second),1,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    checked = Checked {class:3,max:0};
+                } else {
+                    match class_max(argument(&parts,first),2,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    match class_max(argument(&parts,second),2,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    checked = Checked {class:3,max:0};
+                }
+                Buffers.append(&mut rust,"ctx."); Buffers.append(&mut rust,&op); Buffers.append(&mut rust,"(");
+                append_argument(&mut rust,&parts,first); Buffers.append(&mut rust,", "); append_argument(&mut rust,&parts,second);
+                if equal(&op,"sign") { Buffers.append(&mut rust,")?"); } else { Buffers.append(&mut rust,")"); }
+            } else if equal(&op,"verify_mac") || equal(&op,"verify_signature") || equal(&op,"seal") || equal(&op,"open") {
+                match arity(program,id,3) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                let first: Int = at(at(program.crypto_nodes,id).args,0).index;
+                let second: Int = at(at(program.crypto_nodes,id).args,1).index;
+                let third: Int = at(at(program.crypto_nodes,id).args,2).index;
+                if equal(&op,"verify_mac") || equal(&op,"seal") || equal(&op,"open") {
+                    match key(program,&parts,first) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                } else {match class_max(argument(&parts,first),1,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }}
+                if equal(&op,"seal") {
+                    let plain: Checked = argument(&parts,second);
+                    if plain.class == 3 { return err[NodeResult,Bytes](message(line,"seal requires public bytes or checked secret plaintext")); }
+                    match class_max(argument(&parts,third),1,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    if plain.max > 4068 { return err[NodeResult,Bytes](message(line,"sealed output exceeds 4096 bytes")); }
+                    checked = Checked {class:1,max:plain.max+28};
+                } else if equal(&op,"open") {
+                    let limit: Int = 0;
+                    match class_max(argument(&parts,second),1,line) {Result.Ok(n) => {limit=n;},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    match class_max(argument(&parts,third),1,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    let max: Int = 0;
+                    if limit > 28 { max=limit-28; }
+                    checked = Checked {class:2,max:max};
+                } else {
+                    match class_max(argument(&parts,second),1,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    match class_max(argument(&parts,third),1,line) {Result.Ok(n) => {},Result.Err(problem) => {return err[NodeResult,Bytes](problem);} }
+                    checked = Checked {class:3,max:0};
+                }
+                Buffers.append(&mut rust,"ctx.");
+                if equal(&op,"seal") && argument(&parts,second).class == 2 { Buffers.append(&mut rust,"seal_secret"); }
+                else { Buffers.append(&mut rust,&op); }
+                Buffers.append(&mut rust,"(");
+                append_argument(&mut rust,&parts,first); Buffers.append(&mut rust,", "); append_argument(&mut rust,&parts,second);
+                Buffers.append(&mut rust,", "); append_argument(&mut rust,&parts,third);
+                if equal(&op,"seal") || equal(&op,"open") { Buffers.append(&mut rust,")?"); }
+                else { Buffers.append(&mut rust,")"); }
+            } else {
+                if argc != 0 {
+                    let detail: Bytes = bytes(8192);
+                    Buffers.append(&mut detail,"unknown crypto operation "); Buffers.append(&mut detail,&op);
+                    return err[NodeResult,Bytes](message(line,&detail));
+                }
+                let found: Bool = false;
+                for p in 0..length(decl.params) {
+                    if same(program,&at(decl.params,p).name,&op) {
+                        found = true;
+                        let bound: Int = 0;
+                        match bounded_type(program,&at(decl.params,p).ty,false) {
+                            Result.Ok(n) => {bound=n;},Result.Err(problem) => {return err[NodeResult,Bytes](problem);}
+                        }
+                        checked = Checked {class:1,max:bound};
+                        Buffers.append(&mut rust,"a"); let pos: Bytes = rust_number(p); Buffers.append(&mut rust,&pos);
+                        break;
+                    }
+                }
+                if !found {
+                    let detail: Bytes = bytes(8192);
+                    Buffers.append(&mut detail,"unknown crypto input "); Buffers.append(&mut detail,&op);
+                    return err[NodeResult,Bytes](message(line,&detail));
+                }
+            }
+            set_at[NodeResult](&mut parts,id,NodeResult {checked:checked,rust:rust});
+        }
+    }
+    if length(work)!=0 { return err[NodeResult,Bytes]("crypto expression work budget exceeded"); }
+    // Only the root byte string crosses the local checked arena boundary.
+    let output: Bytes = bytes(length(at(parts,root.index).rust)+1);
+    Buffers.append(&mut output,&at(parts,root.index).rust);
+    return ok[NodeResult,Bytes](NodeResult {checked:argument(&parts,root.index),rust:output});
+}
+
+pub fn infer(program: &Ast.Program, decl: &Ast.CryptoDecl, node: &Ast.CryptoId, depth: Int) -> Result[Checked,Bytes] {
+    match evaluate(program,decl,node,depth) {
+        Result.Ok(value) => {return ok[Checked,Bytes](value.checked);},
+        Result.Err(problem) => {return err[Checked,Bytes](problem);}
+    }
+}
+pub fn render(program: &Ast.Program, decl: &Ast.CryptoDecl, node: &Ast.CryptoId) -> Result[Bytes,Bytes] {
+    match evaluate(program,decl,node,0) {
+        Result.Ok(value) => {return ok[Bytes,Bytes](value.rust);},
+        Result.Err(problem) => {return err[Bytes,Bytes](problem);}
+    }
+}
+fn reserved(name: &Bytes) -> Bool {
+    return equal(name,"secret") || equal(name,"random") || equal(name,"sha256") || equal(name,"mac") ||
+        equal(name,"verify_mac") || equal(name,"sign") || equal(name,"verify_signature") || equal(name,"seal") ||
+        equal(name,"open") || equal(name,"password_hash") || equal(name,"password_verify") || equal(name,"secret_equal");
+}
+fn check_entry(program: &Ast.Program, entry: &Ast.CryptoDecl, index: Int) -> Result[Int,Bytes] {
+    for j in 0..index {
+        if same(program,&at(program.crypto,j).name,&named(program,&entry.name)) {
+            let detail: Bytes = bytes(8192); Buffers.append(&mut detail,"duplicate crypto entry ");
+            let label: Bytes = named(program,&entry.name); Buffers.append(&mut detail,&label);
+            return err[Int,Bytes](message(entry.line,&detail));
+        }
+    }
+    for j in 0..length(program.functions) {
+        if same(program,&at(program.functions,j).name,&named(program,&entry.name)) {
+            let detail: Bytes = bytes(8192); Buffers.append(&mut detail,"duplicate crypto entry ");
+            let label: Bytes = named(program,&entry.name); Buffers.append(&mut detail,&label);
+            return err[Int,Bytes](message(entry.line,&detail));
+        }
+    }
+    let roles: Int = length(entry.roles);
+    if roles < 1 || roles > 16 {return err[Int,Bytes](message(entry.line,"crypto roles must be distinct nonnegative integers (1..16)"));}
+    for j in 0..roles {
+        if at(entry.roles,j) < 0 {return err[Int,Bytes](message(entry.line,"crypto roles must be distinct nonnegative integers (1..16)"));}
+        for k in 0..j {
+            if at(entry.roles,j) == at(entry.roles,k) {return err[Int,Bytes](message(entry.line,"crypto roles must be distinct nonnegative integers (1..16)"));}
+        }
+    }
+    if length(entry.params) > 3 {return err[Int,Bytes](message(entry.line,"crypto accepts at most three bounded public inputs"));}
+    for p in 0..length(entry.params) {
+        let pname: Bytes = named(program,&at(entry.params,p).name);
+        if reserved(&pname) {return err[Int,Bytes](message(at(entry.params,p).line,"duplicate or reserved crypto input"));}
+        for q in 0..p {
+            if same(program,&at(entry.params,q).name,&pname) {
+                return err[Int,Bytes](message(at(entry.params,p).line,"duplicate or reserved crypto input"));
+            }
+        }
+        match bounded_type(program,&at(entry.params,p).ty,false) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+    }
+    let result: Checked = Checked {class:0,max:0};
+    match infer(program,entry,&entry.body,0) {
+        Result.Ok(value) => {result=value;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+    if same(program,&entry.result,"Bool") {
+        if result.class != 3 {return err[Int,Bytes](message(entry.line,"crypto result must be Bool"));}
+    } else {
+        let max: Int = 0;
+        match bounded_type(program,&entry.result,false) {
+            Result.Ok(value) => {max=value;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        if result.class != 1 || result.max > max {
+            return err[Int,Bytes](message(entry.line,"secret or oversized crypto result cannot enter public output"));
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+pub fn check(program: &Ast.Program) -> Result[Int,Bytes] {
+    for i in 0..length(program.crypto) {
+        match check_entry(program,&at(program.crypto,i),i) {
+            Result.Ok(value) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+    }
+    return ok[Int,Bytes](0);
+}

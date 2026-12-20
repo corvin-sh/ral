@@ -1,0 +1,8 @@
+type LeftKey = Int[0, 5];
+type RightKey = Int[0, 5];
+type Val = Int[0, 5];
+type LeftMap = Map[LeftKey, Val, 3];
+type RightMap = Map[RightKey, Val, 3];
+record Row { key: LeftKey; left: Val; right: Val; }
+type Rows = Seq[Row, 3];
+fn BadJoin() -> Rows { join[Rows](items[LeftMap]((2, 1)), items[RightMap]((2, 2))) }

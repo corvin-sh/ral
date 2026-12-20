@@ -1,0 +1,10 @@
+module ParserCheck;
+import "compiler/parser.ral";
+
+// Parse one bounded input. Acceptance here is syntactic, not verification.
+pub fn main() -> Int {
+    match Parser.parse(read(65536)) {
+        Result.Err(_) => { return 1; },
+        Result.Ok(_) => { return 0; }
+    }
+}

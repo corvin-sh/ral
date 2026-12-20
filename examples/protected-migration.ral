@@ -1,0 +1,76 @@
+type Units = Int[0, 1000000];
+type AccountId = Int[0, 1000000];
+type TenantId = Int[0, 1000000];
+type UnixSecond = Int[0, 4102444800];
+table Accounts {
+    owner_id: AccountId;
+    tenant_id: TenantId;
+    available: Units;
+    expires_at: UnixSecond;
+    legal_hold: Bool;
+    owned by owner_id;
+    tenant by tenant_id;
+    permit read role 1;
+    permit write role 1;
+    version 2;
+    unique (tenant_id, expires_at);
+    index (available);
+    keyed transition take(q: Units) {
+        require enough: row.available >= q;
+        set available = row.available - q;
+    }
+}
+table Reservations {
+    owner_id: AccountId;
+    tenant_id: TenantId;
+    account_id: AccountId;
+    units: Units;
+    owned by owner_id;
+    tenant by tenant_id;
+    permit read role 1;
+    permit write role 1;
+    version 2;
+    unique (owner_id, account_id);
+    foreign (account_id) references Accounts (id);
+}
+evolve Accounts {
+    previous {
+        owner_id: AccountId;
+        tenant_id: TenantId;
+        balance: Units;
+        expires_absolute: UnixSecond;
+        hold_flag: Bool;
+        owned by owner_id;
+        tenant by tenant_id;
+        permit read role 1;
+        permit write role 1;
+        version 1;
+        unique (tenant_id, expires_absolute);
+        index (balance);
+    }
+    map owner_id from owner_id;
+    map tenant_id from tenant_id;
+    map available from balance;
+    map expires_at from expires_absolute;
+    map legal_hold from hold_flag;
+}
+evolve Reservations {
+    previous {
+        owner_id: AccountId;
+        tenant_id: TenantId;
+        account_id: AccountId;
+        units: Units;
+        owned by owner_id;
+        tenant by tenant_id;
+        permit read role 1;
+        permit write role 1;
+        version 1;
+        unique (owner_id, account_id);
+        foreign (account_id) references Accounts (id);
+    }
+    map owner_id from owner_id;
+    map tenant_id from tenant_id;
+    map account_id from account_id;
+    map units from units;
+}
+retention Accounts { expires expires_at; hold legal_hold; }

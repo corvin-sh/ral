@@ -1,0 +1,220 @@
+module K5Translation;
+import "compiler/coreast.ral";
+import "compiler/coreparser.ral";
+import "compiler/corebackend.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+// A deliberately separate compiler entry: the production CoreBackend is not edited.
+// This pass emits the operator DAG as it lowers the very same parsed Core module
+// and checks the complete CoreBackend Rust representation byte for byte.
+record Lowered { rust: Bytes; tape: Bytes; }
+fn put(out: &mut Bytes, text: &Bytes) -> Int { return Buffers.append(out,text); }
+fn number(out: &mut Bytes, value: Int) -> Int {
+    let digits: Bytes = Numbers.format_i64(value,24);
+    return put(out,&digits);
+}
+fn named(unit: &CoreAst.Module, span: &CoreAst.Span, spelling: &Bytes) -> Bool {
+    return Buffers.range_equal(&unit.source,span.start,span.length,spelling,0,length(spelling));
+}
+fn int_type(unit: &CoreAst.Module, index: Int) -> Bool {
+    if index < 0 || index >= length(&unit.types) { return false; } else {}
+    match at(&unit.types,index).kind {
+        CoreAst.TypeKind.Integer => { return true; },
+        CoreAst.TypeKind.Boolean => {}, CoreAst.TypeKind.ByteString => {},
+        CoreAst.TypeKind.ProcessValue => {}, CoreAst.TypeKind.Sequence(_) => {},
+        CoreAst.TypeKind.Optional(_) => {}, CoreAst.TypeKind.Outcome(_) => {},
+        CoreAst.TypeKind.Named(_) => {}
+    }
+    return false;
+}
+fn lower(unit: &CoreAst.Module) -> Result[Lowered,Bytes] {
+    if !named(unit,&unit.name,&"Simple") || length(&unit.imports) != 0 ||
+        length(&unit.records) != 0 || length(&unit.variants) != 0 ||
+        length(&unit.functions) != 1 || length(&unit.statements) != 1 ||
+        length(&unit.blocks) != 2 || length(&at(&unit.blocks,1).statements) != 1 {
+        return err[Lowered,Bytes]("only one Simple.run return is supported");
+    } else {}
+    let count: Int = length(&at(&unit.functions,0).parameters);
+    if !at(&unit.functions,0).public || !named(unit,&at(&unit.functions,0).name,&"run") || count < 1 || count > 4 ||
+        at(&unit.functions,0).body.index != 1 || !int_type(unit,at(&unit.functions,0).result.index) {
+        return err[Lowered,Bytes]("unsupported function signature");
+    } else {}
+    for i in 0..count {
+        let expected_name: Bytes = slice(&"xyzt",i,1,1);
+        if at(&at(&unit.functions,0).parameters,i).mode != 0 ||
+            !int_type(unit,at(&at(&unit.functions,0).parameters,i).ty.index) ||
+            !named(unit,&at(&at(&unit.functions,0).parameters,i).name,&expected_name) {
+            return err[Lowered,Bytes]("expected owned Int arguments x,y,z,t");
+        } else {}
+    }
+    let root: Int = 0;
+    match at(&unit.statements,0).kind {
+        CoreAst.StmtKind.Return(value) => { root = value.index; },
+        CoreAst.StmtKind.Let(_) => {}, CoreAst.StmtKind.Assign(_) => {},
+        CoreAst.StmtKind.AssignField(_) => {}, CoreAst.StmtKind.Evaluate(_) => {},
+        CoreAst.StmtKind.Conditional(_) => {}, CoreAst.StmtKind.Iterate(_) => {},
+        CoreAst.StmtKind.BoundedLoop(_) => {}, CoreAst.StmtKind.Break => {},
+        CoreAst.StmtKind.Continue => {}, CoreAst.StmtKind.Match(_) => {}
+    }
+    if root < 1 || root != length(&unit.expressions)-1 ||
+        at(&at(&unit.blocks,1).statements,0).index != 0 {
+        return err[Lowered,Bytes]("return must consume complete expression arena");
+    } else {}
+    let nodes: Seq[Bytes] = seq[Bytes](length(&unit.expressions));
+    append_to[Bytes](&mut nodes,"");
+    let tape: Bytes = bytes(length(&unit.source)*3+256);
+    put(&mut tape,&"ARGS "); number(&mut tape,count); put(&mut tape,&"\n");
+    for offset in 0..length(&unit.expressions)-1 {
+        let i: Int = offset+1;
+        let code: Bytes = bytes(length(&unit.source)*2+64);
+        put(&mut tape,&"N "); number(&mut tape,i); put(&mut tape,&" ");
+        match at(&unit.expressions,i).kind {
+            CoreAst.ExprKind.Integer(n) => {
+                put(&mut tape,&"L "); number(&mut tape,n);
+                if n == -9223372036854775807-1 { put(&mut code,&"i64::MIN"); }
+                else { number(&mut code,n); put(&mut code,&"i64"); }
+            },
+            CoreAst.ExprKind.Variable(span) => {
+                let slot: Int = -1;
+                for j in 0..count {
+                    if named(unit,&span,&CoreAst.text(unit,&at(&at(&unit.functions,0).parameters,j).name,1)) { slot = j; break; } else {}
+                }
+                if slot < 0 { return err[Lowered,Bytes]("unknown variable"); } else {}
+                put(&mut tape,&"V "); number(&mut tape,slot);
+                put(&mut code,&"v_");
+                let variable: Bytes = CoreAst.text(unit,&span,span.length);
+                put(&mut code,&variable);
+            },
+            CoreAst.ExprKind.Unary(u) => {
+                if !named(unit,&u.op,&"-") || u.value.index < 1 || u.value.index >= i {
+                    return err[Lowered,Bytes]("unsupported unary expression");
+                } else {}
+                put(&mut tape,&"G "); number(&mut tape,u.value.index);
+                put(&mut code,&"host::neg("); put(&mut code,&at(&nodes,u.value.index)); put(&mut code,&")?");
+            },
+            CoreAst.ExprKind.Binary(b) => {
+                if b.left.index < 1 || b.right.index < 1 ||
+                    b.left.index >= i || b.right.index >= i {
+                    return err[Lowered,Bytes]("invalid operand order");
+                } else {}
+                let symbol: Bytes = CoreAst.text(unit,&b.op,b.op.length);
+                if equal(&symbol,&"+") { put(&mut tape,&"A "); put(&mut code,&"host::add("); }
+                else if equal(&symbol,&"-") { put(&mut tape,&"S "); put(&mut code,&"host::sub("); }
+                else if equal(&symbol,&"*") { put(&mut tape,&"M "); put(&mut code,&"host::mul("); }
+                else { return err[Lowered,Bytes]("unsupported operator"); }
+                number(&mut tape,b.left.index); put(&mut tape,&" "); number(&mut tape,b.right.index);
+                put(&mut code,&at(&nodes,b.left.index)); put(&mut code,&", ");
+                put(&mut code,&at(&nodes,b.right.index)); put(&mut code,&")?");
+            },
+            CoreAst.ExprKind.Boolean(_) => { return err[Lowered,Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Text(_) => { return err[Lowered,Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Borrow(_) => { return err[Lowered,Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Field(_) => { return err[Lowered,Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Record(_) => { return err[Lowered,Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Call(_) => { return err[Lowered,Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Case(_) => { return err[Lowered,Bytes]("unsupported expression"); }
+        }
+        put(&mut tape,&"\n");
+        append_to[Bytes](&mut nodes,code);
+    }
+    // Reject unused subexpressions, not only an identical top-level Rust body.
+    let seen: Seq[Int] = seq[Int](length(&unit.expressions));
+    for i in 0..length(&unit.expressions) { append_to[Int](&mut seen,0); }
+    let pending: Seq[Int] = seq[Int](length(&unit.expressions)*2);
+    append_to[Int](&mut pending,root);
+    loop length(&unit.expressions)*3 {
+        if length(&pending) == 0 { break; } else {}
+        let i: Int = pop[Int](&mut pending);
+        if at(&seen,i) == 0 {
+            set_at[Int](&mut seen,i,1);
+            match at(&unit.expressions,i).kind {
+                CoreAst.ExprKind.Unary(u) => { append_to[Int](&mut pending,u.value.index); },
+                CoreAst.ExprKind.Binary(b) => {
+                    append_to[Int](&mut pending,b.left.index);
+                    append_to[Int](&mut pending,b.right.index);
+                },
+                CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Variable(_) => {},
+                CoreAst.ExprKind.Boolean(_) => {}, CoreAst.ExprKind.Text(_) => {},
+                CoreAst.ExprKind.Borrow(_) => {}, CoreAst.ExprKind.Field(_) => {},
+                CoreAst.ExprKind.Record(_) => {}, CoreAst.ExprKind.Call(_) => {},
+                CoreAst.ExprKind.Case(_) => {}
+            }
+        } else {}
+    }
+    if length(&pending) != 0 { return err[Lowered,Bytes]("expression graph budget exceeded"); } else {}
+    for offset in 0..length(&unit.expressions)-1 {
+        let i: Int = offset+1;
+        if at(&seen,i) == 0 { return err[Lowered,Bytes]("unused expression"); } else {}
+    }
+    put(&mut tape,&"ROOT "); number(&mut tape,root); put(&mut tape,&"\n");
+    let rust: Bytes = bytes(length(&unit.source)*4+512);
+    put(&mut rust,&"mod m_Simple { use crate::host;\npub(super) fn fn_run(");
+    for i in 0..count {
+        if i != 0 { put(&mut rust,&","); } else {}
+        put(&mut rust,&"mut v_");
+        let variable: Bytes = CoreAst.text(unit,&at(&at(&unit.functions,0).parameters,i).name,1);
+        put(&mut rust,&variable); put(&mut rust,&": i64");
+    }
+    put(&mut rust,&") -> host::R<i64> { host::tick()?; return Ok(");
+    put(&mut rust,&at(&nodes,root));
+    put(&mut rust,&");\n }\npub(super) fn fn_main() -> host::R<i64> { host::tick()?; return Ok(0i64);\n }\n}\n");
+    put(&mut rust,&"fn main() { match m_Simple::fn_main() { Ok(code) if (0..=255).contains(&code) => std::process::exit(code as i32), Ok(_) => { eprintln!(\"resource: exit code out of range\"); std::process::exit(1); }, Err(e) => { eprintln!(\"{e}\"); std::process::exit(1); } } }\n");
+    return ok[Lowered,Bytes](Lowered {rust:rust,tape:tape});
+}
+fn compile(path: &Bytes, output: &Bytes) -> Result[Bytes,Bytes] {
+    let source: Bytes = host_read(path,1048576);
+    match CoreParser.parse(slice(&source,0,length(&source),length(&source))) {
+        Result.Err(e) => { return err[Bytes,Bytes](e); },
+        Result.Ok(unit) => {
+            match lower(&unit) {
+                Result.Err(e) => { return err[Bytes,Bytes](e); },
+                Result.Ok(expected) => {
+                    let extended: Bytes = bytes(length(&source)+48);
+                    put(&mut extended,&source);
+                    put(&mut extended,&"\npub fn main() -> Int { return 0; }\n");
+                    match CoreParser.parse(extended) {
+                        Result.Err(e) => { return err[Bytes,Bytes](e); },
+                        Result.Ok(full) => {
+                            let modules: Seq[CoreAst.Module] = seq[CoreAst.Module](1);
+                            append_to[CoreAst.Module](&mut modules,full);
+                            let order: Seq[Int] = seq[Int](1);
+                            append_to[Int](&mut order,0);
+                            match CoreBackend.generate(&modules,&order,0,false) {
+                                Result.Err(e) => { return err[Bytes,Bytes](e); },
+                                Result.Ok(actual) => {
+                                    if !equal(&actual,&expected.rust) {
+                                        return err[Bytes,Bytes]("CoreBackend Rust differs from operator lowering");
+                                    } else {}
+                                    host_write_new(output,&actual);
+                                    return ok[Bytes,Bytes](expected.tape);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+pub fn main() -> Int {
+    if arg_count() != 5 { return 2; } else {}
+    let a: Bytes = arg(1,4096);
+    let b: Bytes = arg(2,4096);
+    let out_a: Bytes = arg(3,4096);
+    let out_b: Bytes = arg(4,4096);
+    match compile(&a,&out_a) {
+        Result.Err(e) => { host_stderr(&e); return 2; },
+        Result.Ok(first) => {
+            match compile(&b,&out_b) {
+                Result.Err(e) => { host_stderr(&e); return 2; },
+                Result.Ok(second) => {
+                    put(&mut first,&"--SPEC--\n");
+                    put(&mut first,&second);
+                    write(&first);
+                    return 0;
+                }
+            }
+        }
+    }
+}

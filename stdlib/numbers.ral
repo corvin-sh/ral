@@ -1,0 +1,66 @@
+module Numbers;
+
+fn invalid_literal() -> Bytes {
+    return "invalid i64 literal";
+}
+
+fn overflow_literal() -> Bytes {
+    return "i64 literal overflow";
+}
+
+// ASCII decimal only; one optional leading + or -, at least one digit, no
+// whitespace, separators or suffixes. Negative accumulation represents MIN
+// without ever computing abs(MIN). Lexical/overflow errors are Result.Err;
+// checked resource failures remain operational errors.
+pub fn parse_i64(input: &Bytes) -> Result[Int,Bytes] {
+    let size: Int = length(input);
+    if size == 0 { return err[Int,Bytes](invalid_literal()); } else {}
+    let start: Int = 0;
+    let negative: Bool = false;
+    let first: Int = get(input, 0);
+    if first == 45 || first == 43 {
+        start = 1;
+        negative = first == 45;
+    } else {}
+    if start == size { return err[Int,Bytes](invalid_literal()); } else {}
+
+    let limit: Int = 0 - 9223372036854775807;
+    if negative { limit = limit - 1; } else {}
+    let cutoff: Int = limit / 10;
+    let last_digit: Int = 0 - (limit % 10);
+    let value: Int = 0;
+    for offset in 0..size - start {
+        let b: Int = get(input, start + offset);
+        if b < 48 || b > 57 { return err[Int,Bytes](invalid_literal()); } else {}
+        let digit: Int = b - 48;
+        if value < cutoff || (value == cutoff && digit > last_digit) {
+            return err[Int,Bytes](overflow_literal());
+        } else {}
+        value = value * 10 - digit;
+    }
+    if negative { return ok[Int,Bytes](value); } else {}
+    return ok[Int,Bytes](0 - value);
+}
+
+// Emit most-significant digits directly, without a scratch buffer. MIN stays
+// negative; the positive divisor never exceeds 10^18.
+pub fn format_i64(value: Int, cap: Int) -> Bytes {
+    let negative: Bool = value < 0;
+    let remaining: Int = value;
+    if !negative { remaining = 0 - value; } else {}
+    let divisor: Int = 1;
+    for position in 0..18 {
+        if remaining / divisor > -10 { break; }
+        divisor = divisor * 10;
+    }
+    let out: Bytes = bytes(cap);
+    if negative { push_to(&mut out, 45); } else {}
+    loop 19 {
+        let digit: Int = 0 - (remaining / divisor);
+        push_to(&mut out,48 + digit);
+        remaining = remaining % divisor;
+        if divisor == 1 { break; }
+        divisor = divisor / 10;
+    }
+    return out;
+}

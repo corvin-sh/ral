@@ -1,0 +1,18 @@
+# Manifest for the proof-harness runtime (`ral-native-runtime`), not a copy of
+# runtime/Cargo.toml. Its library is proofs/native/rt.rs; the proofs/*_checks.py
+# runners copy this file into each generated proof corpus as runtime/Cargo.toml.
+# Kept in the repository (rather than generated) so the pinned dependency
+# versions are reviewed and hashed with the proof inputs.
+[package]
+name = "ral-native-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../rt.rs"
+
+[dependencies]
+num-bigint = "=0.4.6"
+num-traits = "=0.2.19"
+serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "unbounded_depth"] }

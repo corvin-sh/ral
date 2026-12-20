@@ -1,0 +1,26 @@
+// Forward/nested pure calls, contracts, lazy Boolean guards, and old-row writes.
+type N = Int[0, 1000];
+fn forward(a: N, b: N) -> N {
+  require room: a + b <= 1000;
+  ensure monotone: result >= a;
+  add(a, b)
+}
+fn add(x: N, y: N) -> N {
+  require room: x + y <= 1000;
+  ensure monotone: result >= x;
+  x + y
+}
+fn choose(seed: N, ignored: N) -> N { seed }
+fn open(active: Bool) -> Bool { active && true }
+table Ledger {
+  value: N;
+  mirror: N;
+  enabled: Bool;
+  invariant aligned: row.value >= row.mirror;
+  transition bump(delta: N, flag: Bool) {
+    require allowed: row.enabled && open(flag);
+    require room: row.value + delta <= 1000;
+    set value = forward(row.value, delta);
+    set mirror = choose(row.value, row.value + delta);
+  }
+}

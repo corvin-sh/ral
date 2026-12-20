@@ -1,0 +1,7 @@
+// Must be rejected: successful AES-GCM authentication does not declassify plaintext.
+type Key = Secret[64];
+type Public = Bytes[128];
+crypto leak(cipher: Public, aad: Public) -> Public {
+    permit write role 1;
+    open(secret(Key, aes_key), cipher, aad)
+}

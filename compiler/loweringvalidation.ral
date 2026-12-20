@@ -1,0 +1,544 @@
+module LoweringValidation;
+import "compiler/ast.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+import "compiler/semantics.ral";
+
+// This printer is separate from Codegen. Every byte of the complete native unit
+// must agree; neither a substring match nor regeneration by Codegen is evidence.
+pub record Binding { name: Bytes; rust: Bytes; ty: Bytes; }
+record Render { rust: Bytes; boolean: Bool; ty: Bytes; }
+
+fn number(out: &mut Bytes, n: Int) -> Int {
+    let digits: Bytes = Numbers.format_i64(n, 21);
+    return Buffers.append(&mut out, &digits);
+}
+fn quoted(out: &mut Bytes, value: &Bytes) -> Int {
+    let q: Bytes = Buffers.quote_rust(value, length(value) * 4 + 4);
+    return Buffers.append(&mut out, &q);
+}
+fn name(program: &Ast.Program, span: &Ast.Span, out: &mut Bytes) -> Int {
+    let value: Bytes = Ast.text(program, span, span.length);
+    return Buffers.append(&mut out, &value);
+}
+fn label(program: &Ast.Program, span: &Ast.Span, out: &mut Bytes) -> Int {
+    let value: Bytes = Ast.text(program, span, span.length);
+    return quoted(&mut out, &value);
+}
+fn span_copy(span: &Ast.Span) -> Ast.Span {
+    return Ast.Span { start: span.start, length: span.length, line: span.line };
+}
+fn id_copy(id: &Ast.ExprId) -> Ast.ExprId { return Ast.ExprId { index: id.index }; }
+fn fail_profile() -> Bytes { return "restricted validation does not support this source construct"; }
+fn same(program: &Ast.Program, left: &Ast.Span, right: &Ast.Span) -> Bool {
+    let a: Bytes = Ast.text(program,left,left.length);
+    let b: Bytes = Ast.text(program,right,right.length);
+    return equal(&a,&b);
+}
+fn index_function(program: &Ast.Program, span: &Ast.Span) -> Int {
+    for i in 0..length(program.functions) {
+        if same(program,span,&at(program.functions,i).name) { return i; } else {}
+    }
+    return -1;
+}
+fn enum_case(program: &Ast.Program, ty: &Ast.Span, case_name: &Ast.Span) -> Result[Int,Bytes] {
+    for i in 0..length(program.types) {
+        if same(program,ty,&at(program.types,i).name) {
+            match at(program.types,i).shape {
+                Ast.TypeShape.Enum(cases) => {
+                    for k in 0..length(cases) {
+                        if same(program,case_name,&at(cases,k)) { return ok[Int,Bytes](k); } else {}
+                    }
+                    return err[Int,Bytes]("unknown enum case");
+                },
+                Ast.TypeShape.Range(shape) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Decimal(shape) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.BigInt(bits) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Text(shape) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Bytes(shape) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Secret(shape) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Option(inner) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Result(shape) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Record(shape) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Collection(shape) => { return err[Int,Bytes]("not an enum type"); },
+                Ast.TypeShape.Variant(cases) => { return err[Int,Bytes]("not an enum type"); }
+            }
+        } else {}
+    }
+    return err[Int,Bytes]("unknown enum type");
+}
+fn binding(program: &Ast.Program, env: &Seq[Binding], span: &Ast.Span) -> Result[Render,Bytes] {
+    for i in 0..length(env) {
+        let canonical: Bytes = Ast.text(program,span,span.length);
+        if equal(&canonical,&at(env,i).name) {
+            let b: Bool = equal(&at(env,i).ty,"Bool");
+            let output: Bytes = bytes(length(&at(env,i).rust) + 8);
+            if b { Buffers.append(&mut output,"("); } else {}
+            Buffers.append(&mut output,&at(env,i).rust);
+            if b { Buffers.append(&mut output," != 0)"); } else {}
+            let typ: Bytes = slice(at(env,i).ty,0,length(&at(env,i).ty),length(&at(env,i).ty));
+            return ok[Render,Bytes](Render { rust: output, boolean: b, ty: typ });
+        } else {}
+    }
+    return err[Render,Bytes]("unbound scalar variable");
+}
+fn child(rendered: &Seq[Render], id: &Ast.ExprId, parent: Int, out: &mut Bytes) -> Int {
+    if id.index < 0 || id.index >= parent || length(&at(rendered,id.index).rust) == 0 { return fail[Int]("invalid expression arena edge"); } else {}
+    return Buffers.append(&mut out,&at(rendered,id.index).rust);
+}
+fn append_slot(out: &mut Bytes, rendered: &Seq[Render], id: &Ast.ExprId, parent: Int) -> Int {
+    if at(rendered,id.index).boolean { Buffers.append(&mut out,"(("); } else {}
+    child(rendered,id,parent,&mut out);
+    if at(rendered,id.index).boolean { Buffers.append(&mut out,") as i64)"); } else {}
+    return length(out);
+}
+fn operand(program: &Ast.Program, id: Ast.ExprId, env: &Seq[Binding], cap: Int) -> Result[Render,Bytes] {
+    if id.index < 0 || id.index >= length(program.exprs) { return err[Render,Bytes]("expression index outside program arena"); } else {}
+    let marked: Seq[Bool] = seq[Bool](length(program.exprs));
+    let rendered: Seq[Render] = seq[Render](length(program.exprs));
+    for i in 0..length(program.exprs) {
+        append_to[Bool](&mut marked,false);
+        append_to[Render](&mut rendered,Render { rust: bytes(0), boolean: false, ty: bytes(0) });
+    }
+    // Append-only parser arena: children must predate parents. Reachability is
+    // computed independently for this environment, rather than checking unrelated
+    // expressions which might use a different lexical binding.
+    let work: Seq[Int] = seq[Int](length(program.exprs) * 4 + 1);
+    append_to[Int](&mut work,id.index);
+    let cursor: Int = 0;
+    for step in 0..length(program.exprs) * 4 + 1 {
+        if cursor >= length(work) { break; } else {}
+        let n: Int = at(work,cursor);
+        cursor = cursor + 1;
+        if n < 0 || n >= length(program.exprs) { return err[Render,Bytes]("invalid expression arena edge"); } else {}
+        if !at(marked,n) {
+            set_at[Bool](&mut marked,n,true);
+            match at(program.exprs,n).kind {
+                Ast.ExprKind.Negative(e) => { append_to[Int](&mut work,e.index); },
+                Ast.ExprKind.Not(e) => { append_to[Int](&mut work,e.index); },
+                Ast.ExprKind.Binary(b) => { append_to[Int](&mut work,b.left.index); append_to[Int](&mut work,b.right.index); },
+                Ast.ExprKind.If(x) => { append_to[Int](&mut work,x.condition.index); append_to[Int](&mut work,x.yes.index); append_to[Int](&mut work,x.no.index); },
+                Ast.ExprKind.Call(x) => { for j in 0..length(x.args) { append_to[Int](&mut work,at(x.args,j).index); } },
+                Ast.ExprKind.Match(x) => { append_to[Int](&mut work,x.value.index); for j in 0..length(x.arms) { append_to[Int](&mut work,at(x.arms,j).value.index); } },
+                // Type.Case receiver is a type name, not an environment slot.
+                Ast.ExprKind.Member(x) => {},
+                Ast.ExprKind.Integer(v) => {}, Ast.ExprKind.Boolean(v) => {}, Ast.ExprKind.Variable(v) => {},
+                Ast.ExprKind.Construct(v) => {}, Ast.ExprKind.Record(v) => {}, Ast.ExprKind.Convert(v) => {},
+                Ast.ExprKind.Narrow(v) => {}, Ast.ExprKind.Decimal(v) => {}, Ast.ExprKind.BigInt(v) => {},
+                Ast.ExprKind.Rescale(v) => {}, Ast.ExprKind.Round(v) => {}, Ast.ExprKind.Multiply(v) => {},
+                Ast.ExprKind.Divide(v) => {}, Ast.ExprKind.Text(v) => {}, Ast.ExprKind.BytesLiteral(v) => {},
+                Ast.ExprKind.Collection(v) => {}, Ast.ExprKind.CollectionOp(v) => {}, Ast.ExprKind.Length(v) => {}
+            }
+        } else {}
+    }
+    if cursor != length(work) { return err[Render,Bytes]("expression worklist exceeded declared budget"); } else {}
+    for i in 0..id.index + 1 {
+        if at(marked,i) {
+            let out: Bytes = bytes(cap);
+            let typ: Bytes = bytes(length(program.source)+16);
+            let boolean: Bool = false;
+            match at(program.exprs,i).kind {
+                Ast.ExprKind.Integer(n) => { Buffers.append(&mut out,"("); number(&mut out,n); Buffers.append(&mut out,"i64)"); Buffers.append(&mut typ,"Int"); },
+                Ast.ExprKind.Boolean(b) => { if b { Buffers.append(&mut out,"true"); } else { Buffers.append(&mut out,"false"); } Buffers.append(&mut typ,"Bool"); boolean = true; },
+                Ast.ExprKind.Variable(v) => {
+                    match binding(program,env,&v.name) {
+                        Result.Ok(r) => { Buffers.append(&mut out,&r.rust); Buffers.append(&mut typ,&r.ty); boolean = r.boolean; },
+                        Result.Err(reason) => { return err[Render,Bytes](reason); }
+                    }
+                },
+                Ast.ExprKind.Construct(v) => {
+                    match v.payload { Option.Some(payload) => { return err[Render,Bytes](fail_profile()); }, Option.None => {} }
+                    match enum_case(program,&v.ty,&v.case_name) {
+                        Result.Ok(k) => { number(&mut out,k); Buffers.append(&mut out,"i64"); name(program,&v.ty,&mut typ); },
+                        Result.Err(reason) => { return err[Render,Bytes](reason); }
+                    }
+                },
+                Ast.ExprKind.Member(v) => {
+                    // A member constructor must have a nominal *type* as its
+                    // receiver, never an arbitrary slot with a matching spelling.
+                    if v.value.index < 0 || v.value.index >= i { return err[Render,Bytes]("non-enum member"); } else {}
+                    match at(program.exprs,v.value.index).kind {
+                        Ast.ExprKind.Variable(receiver) => {
+                            if receiver.row_prefix { return err[Render,Bytes]("non-enum member"); } else {}
+                            match enum_case(program,&receiver.name,&v.field) {
+                                Result.Ok(k) => { number(&mut out,k); Buffers.append(&mut out,"i64"); name(program,&receiver.name,&mut typ); },
+                                Result.Err(reason) => { return err[Render,Bytes](reason); }
+                            }
+                        },
+                        Ast.ExprKind.Integer(n) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Boolean(b) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Construct(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Negative(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Not(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Record(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Member(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Convert(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Narrow(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Decimal(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.BigInt(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Rescale(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Round(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Multiply(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Divide(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Text(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.BytesLiteral(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Collection(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.CollectionOp(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Length(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Binary(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Call(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.If(x) => { return err[Render,Bytes]("non-enum member"); },
+                        Ast.ExprKind.Match(x) => { return err[Render,Bytes]("non-enum member"); }
+                    }
+                },
+                Ast.ExprKind.Negative(x) => { Buffers.append(&mut out,"std::ops::Neg::neg("); child(&rendered,&x,i,&mut out); Buffers.append(&mut out,")"); Buffers.append(&mut typ,"Int"); },
+                Ast.ExprKind.Not(x) => { Buffers.append(&mut out,"(!"); child(&rendered,&x,i,&mut out); Buffers.append(&mut out,")"); Buffers.append(&mut typ,"Bool"); boolean = true; },
+                Ast.ExprKind.Binary(x) => {
+                    if x.op <= 3 {
+                        if x.op == 1 { Buffers.append(&mut out,"std::ops::Add::add("); } else {
+                            if x.op == 2 { Buffers.append(&mut out,"std::ops::Sub::sub("); } else { Buffers.append(&mut out,"std::ops::Mul::mul("); }
+                        }
+                        child(&rendered,&x.left,i,&mut out); Buffers.append(&mut out,", "); child(&rendered,&x.right,i,&mut out); Buffers.append(&mut out,")"); Buffers.append(&mut typ,"Int");
+                    } else {
+                        Buffers.append(&mut out,"("); child(&rendered,&x.left,i,&mut out);
+                        if x.op == 4 { Buffers.append(&mut out," < "); } else { if x.op == 5 { Buffers.append(&mut out," <= "); } else { if x.op == 6 { Buffers.append(&mut out," > "); } else { if x.op == 7 { Buffers.append(&mut out," >= "); } else { if x.op == 8 { Buffers.append(&mut out," == "); } else { if x.op == 9 { Buffers.append(&mut out," != "); } else { if x.op == 10 { Buffers.append(&mut out," && "); } else { if x.op == 11 { Buffers.append(&mut out," || "); } else { return err[Render,Bytes]("unknown scalar operator"); } } } } } } } }
+                        child(&rendered,&x.right,i,&mut out); Buffers.append(&mut out,")"); Buffers.append(&mut typ,"Bool"); boolean = true;
+                    }
+                },
+                Ast.ExprKind.If(x) => {
+                    Buffers.append(&mut out,"(if "); child(&rendered,&x.condition,i,&mut out); Buffers.append(&mut out," { "); child(&rendered,&x.yes,i,&mut out); Buffers.append(&mut out," } else { "); child(&rendered,&x.no,i,&mut out); Buffers.append(&mut out," })");
+                    Buffers.append(&mut typ,&at(rendered,x.yes.index).ty); boolean = at(rendered,x.yes.index).boolean;
+                },
+                Ast.ExprKind.Call(x) => {
+                    let f: Int = index_function(program,&x.name);
+                    if f < 0 { return err[Render,Bytes]("unknown scalar function"); } else {}
+                    Buffers.append(&mut out,"f"); number(&mut out,f); Buffers.append(&mut out,"(");
+                    for j in 0..length(x.args) {
+                        if j > 0 { Buffers.append(&mut out,", "); } else {}
+                        append_slot(&mut out,&rendered,&at(x.args,j),i);
+                    }
+                    Buffers.append(&mut out,")"); name(program,&at(program.functions,f).result,&mut typ);
+                    boolean = equal(&typ,"Bool");
+                    if boolean {
+                        let wrapped: Bytes = bytes(cap);
+                        Buffers.append(&mut wrapped,"("); Buffers.append(&mut wrapped,&out); Buffers.append(&mut wrapped," != 0)");
+                        set_at[Render](&mut rendered,i,Render { rust: wrapped, boolean: boolean, ty: typ });
+                        continue;
+                    } else {}
+                },
+                Ast.ExprKind.Match(x) => {
+                    if length(x.arms) == 0 { return err[Render,Bytes]("empty enum match"); } else {}
+                    let enum_ty: Bytes = Ast.text(program,&at(x.arms,0).ty,at(x.arms,0).ty.length);
+                    if !equal(&at(rendered,x.value.index).ty,&enum_ty) { return err[Render,Bytes]("match scrutinee must have nominal enum type"); } else {}
+                    let count: Int = 0;
+                    for k in 0..length(program.types) {
+                        if equal(&enum_ty,&Ast.text(program,&at(program.types,k).name,at(program.types,k).name.length)) {
+                            match at(program.types,k).shape {
+                                Ast.TypeShape.Enum(cases) => { count = length(cases); },
+                                Ast.TypeShape.Range(v) => {}, Ast.TypeShape.Decimal(v) => {}, Ast.TypeShape.BigInt(v) => {}, Ast.TypeShape.Text(v) => {}, Ast.TypeShape.Bytes(v) => {}, Ast.TypeShape.Secret(v) => {}, Ast.TypeShape.Option(v) => {}, Ast.TypeShape.Result(v) => {}, Ast.TypeShape.Record(v) => {}, Ast.TypeShape.Collection(v) => {}, Ast.TypeShape.Variant(v) => {}
+                            }
+                        } else {}
+                    }
+                    if count == 0 || count != length(x.arms) { return err[Render,Bytes]("enum match must be exhaustive"); } else {}
+                    let seen: Seq[Bool] = seq[Bool](count);
+                    for k in 0..count { append_to[Bool](&mut seen,false); }
+                    Buffers.append(&mut out,"(match "); child(&rendered,&x.value,i,&mut out); Buffers.append(&mut out," {");
+                    for k in 0..length(x.arms) {
+                        if !equal(&Ast.text(program,&at(x.arms,k).ty,at(x.arms,k).ty.length),&enum_ty) { return err[Render,Bytes]("wrong nominal enum match arm"); } else {}
+                        match at(x.arms,k).binding { Option.Some(v) => { return err[Render,Bytes]("payload binding in closed enum match"); }, Option.None => {} }
+                        match enum_case(program,&at(x.arms,k).ty,&at(x.arms,k).case_name) {
+                            Result.Ok(ordinal) => {
+                                if at(seen,ordinal) { return err[Render,Bytes]("duplicate enum match arm"); } else {}
+                                set_at[Bool](&mut seen,ordinal,true);
+                                Buffers.append(&mut out," "); number(&mut out,ordinal); Buffers.append(&mut out,"i64 => "); child(&rendered,&at(x.arms,k).value,i,&mut out); Buffers.append(&mut out,",");
+                            },
+                            Result.Err(reason) => { return err[Render,Bytes](reason); }
+                        }
+                    }
+                    Buffers.append(&mut out," _ => unreachable!(\"validated exhaustive match\"), })");
+                    Buffers.append(&mut typ,&at(rendered,at(x.arms,0).value.index).ty);
+                    boolean = at(rendered,at(x.arms,0).value.index).boolean;
+                },
+                Ast.ExprKind.Record(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Convert(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Narrow(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Decimal(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.BigInt(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Rescale(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Round(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Multiply(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Divide(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Text(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.BytesLiteral(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Collection(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.CollectionOp(v) => { return err[Render,Bytes](fail_profile()); },
+                Ast.ExprKind.Length(v) => { return err[Render,Bytes](fail_profile()); }
+            }
+            set_at[Render](&mut rendered,i,Render { rust: out, boolean: boolean, ty: typ });
+        } else {}
+    }
+    let answer: Bytes = bytes(cap);
+    Buffers.append(&mut answer,&at(rendered,id.index).rust);
+    let ty: Bytes = bytes(length(program.source)+16);
+    Buffers.append(&mut ty,&at(rendered,id.index).ty);
+    return ok[Render,Bytes](Render { rust: answer, boolean: at(rendered,id.index).boolean, ty: ty });
+}
+
+fn expression(program: &Ast.Program, id: Ast.ExprId, env: &Seq[Binding], slot: Bool, cap: Int) -> Result[Bytes,Bytes] {
+    match operand(program,id,env,cap) {
+        Result.Err(e) => { return err[Bytes,Bytes](e); },
+        Result.Ok(r) => {
+            let out: Bytes = bytes(cap);
+            if slot && r.boolean { Buffers.append(&mut out,"(("); } else {}
+            Buffers.append(&mut out,&r.rust);
+            if slot && r.boolean { Buffers.append(&mut out,") as i64)"); } else {}
+            return ok[Bytes,Bytes](out);
+        }
+    }
+}
+
+fn descriptor(program: &Ast.Program, field: &Ast.Field, out: &mut Bytes) -> Result[Int,Bytes] {
+    Buffers.append(&mut out,"Field { name: "); label(program,&field.name,&mut out); Buffers.append(&mut out,", kind: ");
+    let ty: Bytes = Ast.text(program,&field.ty,field.ty.length);
+    if equal(&ty,"Bool") { Buffers.append(&mut out,"Kind::Bool"); } else {
+        let found: Bool = false;
+        for i in 0..length(program.types) {
+            if same(program,&field.ty,&at(program.types,i).name) {
+                found = true;
+                match at(program.types,i).shape {
+                    Ast.TypeShape.Range(v) => { Buffers.append(&mut out,"Kind::Int { min: "); number(&mut out,v.min); Buffers.append(&mut out,"i64, max: "); number(&mut out,v.max); Buffers.append(&mut out,"i64 }"); },
+                    Ast.TypeShape.Enum(cases) => {
+                        Buffers.append(&mut out,"Kind::Enum(&[");
+                        for j in 0..length(cases) { if j > 0 { Buffers.append(&mut out,", "); } else {} label(program,&at(cases,j),&mut out); }
+                        Buffers.append(&mut out,"])");
+                    },
+                    Ast.TypeShape.Decimal(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.BigInt(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Text(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Bytes(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Secret(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Option(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Result(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Record(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Collection(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Variant(v) => { return err[Int,Bytes](fail_profile()); }
+                }
+            } else {}
+        }
+        if !found { return err[Int,Bytes]("unknown scalar field type"); } else {}
+    }
+    Buffers.append(&mut out," }");
+    return ok[Int,Bytes](length(out));
+}
+
+fn render_into(program: &Ast.Program, id: &Ast.ExprId, env: &Seq[Binding], slot: Bool, cap: Int, out: &mut Bytes) -> Result[Int,Bytes] {
+    match expression(program,id_copy(id),env,slot,cap) {
+        Result.Ok(value) => { Buffers.append(&mut out,&value); return ok[Int,Bytes](length(out)); },
+        Result.Err(reason) => { return err[Int,Bytes](reason); }
+    }
+}
+fn add_binding(program: &Ast.Program, span: &Ast.Span, ty: &Ast.Span, rust: Bytes, row: Bool, env: &mut Seq[Binding]) -> Int {
+    let name_bytes: Bytes = bytes(span.length + 4);
+    if row { Buffers.append(&mut name_bytes,"row."); } else {}
+    name(program,span,&mut name_bytes);
+    let kind: Bytes = Ast.text(program,ty,ty.length);
+    return append_to[Binding](&mut env,Binding { name: name_bytes, rust: rust, ty: kind });
+}
+fn assignment_index(program: &Ast.Program, assignments: &Seq[Ast.Assignment], field: &Ast.Span) -> Int {
+    for j in 0..length(assignments) {
+        if same(program,&at(assignments,j).field,field) { return j; } else {}
+    }
+    return -1;
+}
+fn owner_index(program: &Ast.Program, table: &Ast.Table) -> Result[Int,Bytes] {
+    match table.owner {
+        Option.None => { return ok[Int,Bytes](-1); },
+        Option.Some(owner) => {
+            for j in 0..length(table.fields) {
+                if same(program,&owner,&at(table.fields,j).name) {
+                    return ok[Int,Bytes](j);
+                } else {}
+            }
+            return err[Int,Bytes]("unknown ownership field");
+        }
+    }
+}
+
+pub fn validate(program: &Ast.Program, emitted: &Bytes) -> Result[Int,Bytes] {
+    match Semantics.check_profile(program) {
+        Result.Err(e) => { return err[Int,Bytes](e); }, Result.Ok(n) => {}
+    }
+    if length(program.queries) != 0 || length(program.coordinators) != 0 || length(program.streams) != 0 || length(program.collections) != 0 || length(program.transactions) != 0 || length(program.routes) != 0 || length(program.clients) != 0 || length(program.queues) != 0 || length(program.jobs) != 0 || length(program.stores) != 0 || length(program.evolutions) != 0 || length(program.retentions) != 0 || length(program.crypto) != 0 { return err[Int,Bytes](fail_profile()); } else {}
+    for t in 0..length(program.types) {
+        match at(program.types,t).shape {
+            Ast.TypeShape.Range(v) => {}, Ast.TypeShape.Enum(v) => {},
+            Ast.TypeShape.Decimal(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.BigInt(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Text(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Bytes(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Secret(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Option(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Result(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Record(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Collection(v) => { return err[Int,Bytes](fail_profile()); }, Ast.TypeShape.Variant(v) => { return err[Int,Bytes](fail_profile()); }
+        }
+    }
+    // Reconstruct from source; a truncated candidate must not shrink this budget.
+    let cap: Int = length(program.source) * 128 + 1048576;
+    let code: Bytes = bytes(cap);
+    Buffers.append(&mut code,"// Generated only after RAL verification; native expressions, not an AST interpreter.\n#![allow(unused_parens, unused_variables, dead_code)]\nuse ral_runtime::{Kind, Case, TypedValue, Apply, Check, Field, Rule, Transition, Table, Policy, BigInt, MultiTransition, RowBinding, Route, WireFormat, Queue, Job, WorkEffect, ObjectStore};\n");
+    for fi in 0..length(program.functions) {
+        let env: Seq[Binding] = seq[Binding](length(at(program.functions,fi).params) + 1);
+        Buffers.append(&mut code,"fn f"); number(&mut code,fi); Buffers.append(&mut code,"(");
+        for pi in 0..length(at(program.functions,fi).params) {
+            let scratch: Bytes = bytes(cap);
+            match descriptor(program,&at(at(program.functions,fi).params,pi),&mut scratch) {
+                Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+            }
+            if pi > 0 { Buffers.append(&mut code,", "); } else {}
+            Buffers.append(&mut code,"a"); number(&mut code,pi); Buffers.append(&mut code,": i64");
+            let slot: Bytes = bytes(32); Buffers.append(&mut slot,"a"); number(&mut slot,pi);
+            add_binding(program,&at(at(program.functions,fi).params,pi).name,&at(at(program.functions,fi).params,pi).ty,slot,false,&mut env);
+        }
+        let result_field: Ast.Field = Ast.Field { name: span_copy(&at(program.functions,fi).name), ty: span_copy(&at(program.functions,fi).result), line: at(program.functions,fi).line };
+        let scratch: Bytes = bytes(cap);
+        match descriptor(program,&result_field,&mut scratch) {
+            Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+        }
+        let contracted: Bool = length(at(program.functions,fi).requires) != 0 || length(at(program.functions,fi).ensures) != 0;
+        if contracted {
+            Buffers.append(&mut code,") -> i64 {\n");
+            for ri in 0..length(at(program.functions,fi).requires) {
+                Buffers.append(&mut code,"  if !(");
+                match render_into(program,&at(at(program.functions,fi).requires,ri).expr,&env,false,cap,&mut code) {
+                    Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+                }
+                Buffers.append(&mut code,") { panic!(");
+                let reason: Bytes = bytes(cap);
+                Buffers.append(&mut reason,"pure function "); name(program,&at(program.functions,fi).name,&mut reason);
+                Buffers.append(&mut reason," precondition "); name(program,&at(at(program.functions,fi).requires,ri).name,&mut reason);
+                Buffers.append(&mut reason," failed");
+                quoted(&mut code,&reason); Buffers.append(&mut code,"); }\n");
+            }
+            Buffers.append(&mut code,"  let result: i64 = ");
+            match render_into(program,&at(program.functions,fi).body,&env,true,cap,&mut code) {
+                Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+            }
+            Buffers.append(&mut code,";\n");
+            let result_slot: Bytes = bytes(6); Buffers.append(&mut result_slot,"result");
+            let result_name: Bytes = bytes(6); Buffers.append(&mut result_name,"result");
+            let result_ty: Bytes = Ast.text(program,&at(program.functions,fi).result,at(program.functions,fi).result.length + 1);
+            append_to[Binding](&mut env,Binding { name: result_name, rust: result_slot, ty: result_ty });
+            for ei in 0..length(at(program.functions,fi).ensures) {
+                Buffers.append(&mut code,"  if !(");
+                match render_into(program,&at(at(program.functions,fi).ensures,ei).expr,&env,false,cap,&mut code) {
+                    Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+                }
+                Buffers.append(&mut code,") { panic!(");
+                let reason: Bytes = bytes(cap);
+                Buffers.append(&mut reason,"pure function "); name(program,&at(program.functions,fi).name,&mut reason);
+                Buffers.append(&mut reason," postcondition "); name(program,&at(at(program.functions,fi).ensures,ei).name,&mut reason);
+                Buffers.append(&mut reason," failed");
+                quoted(&mut code,&reason); Buffers.append(&mut code,"); }\n");
+            }
+            Buffers.append(&mut code,"  result\n}\n");
+        } else {
+            Buffers.append(&mut code,") -> i64 { ");
+            match render_into(program,&at(program.functions,fi).body,&env,true,cap,&mut code) {
+                Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+            }
+            Buffers.append(&mut code," }\n");
+        }
+    }
+    for ti in 0..length(program.tables) {
+        match at(program.tables,ti).tenant { Option.Some(value) => { return err[Int,Bytes](fail_profile()); }, Option.None => {} }
+        match at(program.tables,ti).version { Option.Some(value) => { return err[Int,Bytes](fail_profile()); }, Option.None => {} }
+        if length(at(program.tables,ti).policies) != 0 || length(at(program.tables,ti).uniques) != 0 || length(at(program.tables,ti).indexes) != 0 || length(at(program.tables,ti).foreign_keys) != 0 || at(program.tables,ti).audit || at(program.tables,ti).observe { return err[Int,Bytes](fail_profile()); } else {}
+        for ri in 0..length(at(program.tables,ti).invariants) {
+            let row_env: Seq[Binding] = seq[Binding](length(at(program.tables,ti).fields));
+            for j in 0..length(at(program.tables,ti).fields) {
+                let slot: Bytes = bytes(32);
+                Buffers.append(&mut slot,"row["); number(&mut slot,j); Buffers.append(&mut slot,"]");
+                add_binding(program,&at(at(program.tables,ti).fields,j).name,&at(at(program.tables,ti).fields,j).ty,slot,true,&mut row_env);
+            }
+            Buffers.append(&mut code,"fn rule_"); number(&mut code,ti); Buffers.append(&mut code,"_"); number(&mut code,ri);
+            Buffers.append(&mut code,"(row: &[i64]) -> bool { ");
+            match render_into(program,&at(at(program.tables,ti).invariants,ri).expr,&row_env,false,cap,&mut code) {
+                Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+            }
+            Buffers.append(&mut code," }\n");
+        }
+        for ai in 0..length(at(program.tables,ti).transitions) {
+            match at(at(program.tables,ti).transitions,ai).fence { Option.Some(value) => { return err[Int,Bytes](fail_profile()); }, Option.None => {} }
+            let env: Seq[Binding] = seq[Binding](length(at(program.tables,ti).fields) + length(at(at(program.tables,ti).transitions,ai).params));
+            for j in 0..length(at(program.tables,ti).fields) {
+                let slot: Bytes = bytes(32); Buffers.append(&mut slot,"row["); number(&mut slot,j); Buffers.append(&mut slot,"]");
+                add_binding(program,&at(at(program.tables,ti).fields,j).name,&at(at(program.tables,ti).fields,j).ty,slot,true,&mut env);
+            }
+            for j in 0..length(at(at(program.tables,ti).transitions,ai).params) {
+                let scratch: Bytes = bytes(cap);
+                match descriptor(program,&at(at(at(program.tables,ti).transitions,ai).params,j),&mut scratch) {
+                    Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+                }
+                let slot: Bytes = bytes(32); Buffers.append(&mut slot,"args["); number(&mut slot,j); Buffers.append(&mut slot,"]");
+                add_binding(program,&at(at(at(program.tables,ti).transitions,ai).params,j).name,&at(at(at(program.tables,ti).transitions,ai).params,j).ty,slot,false,&mut env);
+            }
+            Buffers.append(&mut code,"fn action_"); number(&mut code,ti); Buffers.append(&mut code,"_"); number(&mut code,ai);
+            Buffers.append(&mut code,"(row: &[i64], args: &[i64], out: &mut [i64]) -> Result<(), &'static str> {\n");
+            for gi in 0..length(at(at(program.tables,ti).transitions,ai).requires) {
+                Buffers.append(&mut code,"  if !(");
+                match render_into(program,&at(at(at(program.tables,ti).transitions,ai).requires,gi).expr,&env,false,cap,&mut code) {
+                    Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+                }
+                Buffers.append(&mut code,") { return Err(");
+                label(program,&at(at(at(program.tables,ti).transitions,ai).requires,gi).name,&mut code);
+                Buffers.append(&mut code,"); }\n");
+            }
+            for j in 0..length(at(program.tables,ti).fields) {
+                Buffers.append(&mut code,"  let next_"); number(&mut code,j); Buffers.append(&mut code,": i64 = ");
+                let assignment: Int = assignment_index(program,&at(at(program.tables,ti).transitions,ai).assignments,&at(at(program.tables,ti).fields,j).name);
+                if assignment >= 0 {
+                    match render_into(program,&at(at(at(program.tables,ti).transitions,ai).assignments,assignment).value,&env,true,cap,&mut code) {
+                        Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+                    }
+                } else {
+                    Buffers.append(&mut code,"row["); number(&mut code,j); Buffers.append(&mut code,"]");
+                }
+                Buffers.append(&mut code,";\n");
+            }
+            for j in 0..length(at(program.tables,ti).fields) {
+                Buffers.append(&mut code,"  out["); number(&mut code,j); Buffers.append(&mut code,"] = next_"); number(&mut code,j); Buffers.append(&mut code,";\n");
+            }
+            Buffers.append(&mut code,"  Ok(())\n}\n");
+        }
+    }
+    Buffers.append(&mut code,"static TABLES: &[Table] = &[\n");
+    for ti in 0..length(program.tables) {
+        Buffers.append(&mut code,"Table { name: "); label(program,&at(program.tables,ti).name,&mut code);
+        Buffers.append(&mut code,", owner: ");
+        match owner_index(program,&at(program.tables,ti)) {
+            Result.Err(reason) => { return err[Int,Bytes](reason); },
+            Result.Ok(owner) => { if owner < 0 { Buffers.append(&mut code,"None"); } else { Buffers.append(&mut code,"Some("); number(&mut code,owner); Buffers.append(&mut code,")"); } }
+        }
+        Buffers.append(&mut code,", tenant: None, policies: &[\n], fields: &[\n");
+        for j in 0..length(at(program.tables,ti).fields) {
+            match descriptor(program,&at(at(program.tables,ti).fields,j),&mut code) {
+                Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+            }
+            Buffers.append(&mut code,",\n");
+        }
+        Buffers.append(&mut code,"], invariants: &[\n");
+        for ri in 0..length(at(program.tables,ti).invariants) {
+            Buffers.append(&mut code,"Rule { name: "); label(program,&at(at(program.tables,ti).invariants,ri).name,&mut code);
+            Buffers.append(&mut code,", check: Check::Scalar(rule_"); number(&mut code,ti); Buffers.append(&mut code,"_"); number(&mut code,ri);
+            Buffers.append(&mut code,") },\n");
+        }
+        Buffers.append(&mut code,"], transitions: &[\n");
+        for ai in 0..length(at(program.tables,ti).transitions) {
+            Buffers.append(&mut code,"Transition { name: "); label(program,&at(at(program.tables,ti).transitions,ai).name,&mut code);
+            if at(at(program.tables,ti).transitions,ai).keyed {
+                Buffers.append(&mut code,", keyed: true, fence: None, params: &[\n");
+            } else { Buffers.append(&mut code,", keyed: false, fence: None, params: &[\n"); }
+            for j in 0..length(at(at(program.tables,ti).transitions,ai).params) {
+                match descriptor(program,&at(at(at(program.tables,ti).transitions,ai).params,j),&mut code) {
+                    Result.Ok(n) => {}, Result.Err(reason) => { return err[Int,Bytes](reason); }
+                }
+                Buffers.append(&mut code,",\n");
+            }
+            Buffers.append(&mut code,"], apply: Apply::Scalar(action_"); number(&mut code,ti); Buffers.append(&mut code,"_"); number(&mut code,ai);
+            Buffers.append(&mut code,") },\n");
+        }
+        Buffers.append(&mut code,"] },\n");
+    }
+    Buffers.append(&mut code,"];\nstatic MULTI: &[MultiTransition] = &[\n];\nstatic CATALOG: ral_runtime::relational::Catalog<'static> = ral_runtime::relational::Catalog { tables: &[\n] };\nstatic QUERIES: &[ral_runtime::relational::QuerySpec] = &[\n];\nstatic ROUTES: &[Route] = &[\n];\nstatic CLIENTS: &[ral_runtime::ClientSpec] = &[\n];\nstatic STORES: &[ObjectStore] = &[\n];\nstatic QUEUES: &[Queue] = &[\n];\nstatic JOBS: &[Job] = &[\n];\nstatic COORDINATORS: &[ral_runtime::coordination::Descriptor] = &[\n];\nstatic EVOLUTIONS: &[ral_runtime::evolution::Evolution] = &[\n];\nstatic RETENTIONS: &[ral_runtime::evolution::Retention] = &[\n];\nstatic OBSERVED: &[ral_runtime::observability::ObservedTable] = &[\n");
+    for ti in 0..length(program.tables) {
+        Buffers.append(&mut code,"ral_runtime::observability::ObservedTable { table: "); label(program,&at(program.tables,ti).name,&mut code);
+        Buffers.append(&mut code,", events: false, audit: false },\n");
+    }
+    Buffers.append(&mut code,"];\nstatic CRYPTO: &[ral_runtime::crypto::CryptoSpec] = &[\n];\nstatic APPLICATION: ral_runtime::Application = ral_runtime::Application {\n    tables: TABLES, catalog: &CATALOG, queries: QUERIES, multi: MULTI, routes: ROUTES, clients: CLIENTS,\n    stores: STORES, queues: QUEUES, jobs: JOBS, coordinators: COORDINATORS, crypto: CRYPTO,\n    evolutions: EVOLUTIONS, retentions: RETENTIONS, observed: OBSERVED,\n};\nfn main() { let args: Vec<String> = std::env::args().collect(); if let Err(error) = ral_runtime::run_application(&APPLICATION) { eprintln!(\"{error}\"); std::process::exit(1); } }\n");
+    if !equal(&code,emitted) { return err[Int,Bytes]("restricted lowering structural validation failed; refusing this native build"); } else {}
+    return ok[Int,Bytes](0);
+}

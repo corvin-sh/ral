@@ -1,0 +1,59 @@
+// Operator supplies RAL_SECRET_FILE (0600). Public Bytes are explicitly
+// classified nonsecret input; AES-GCM open produces Secret, not public Bytes.
+type Message = Bytes[512];
+type Associated = Bytes[128];
+type Digest = Bytes[32];
+type Mac = Bytes[32];
+type Signature = Bytes[64];
+type Ciphertext = Bytes[540];
+type PasswordHash = Bytes[48];
+type Key = Secret[64];
+
+crypto digest(message: Message) -> Digest {
+    permit write role 1;
+    sha256(message)
+}
+crypto random_digest() -> Digest {
+    permit write role 1;
+    sha256(random(32))
+}
+crypto tag(message: Message) -> Mac {
+    permit write role 1;
+    mac(secret(Key, mac_key), message)
+}
+crypto tag_valid(message: Message, tag: Mac) -> Bool {
+    permit write role 1;
+    verify_mac(secret(Key, mac_key), message, tag)
+}
+crypto signature(message: Message) -> Signature {
+    permit write role 1;
+    sign(secret(Key, signing_key), message)
+}
+crypto signature_valid(public: Digest, message: Message, signature: Signature) -> Bool {
+    permit write role 1;
+    verify_signature(public, message, signature)
+}
+crypto encrypt(message: Message, associated: Associated) -> Ciphertext {
+    permit write role 1;
+    seal(secret(Key, aes_key), message, associated)
+}
+crypto decrypted_digest(cipher: Ciphertext, associated: Associated) -> Digest {
+    permit write role 1;
+    sha256(open(secret(Key, aes_key), cipher, associated))
+}
+crypto decrypted_equals(cipher: Ciphertext, associated: Associated) -> Bool {
+    permit write role 1;
+    secret_equal(open(secret(Key, aes_key), cipher, associated), secret(Key, expected_message))
+}
+crypto rewrap(cipher: Ciphertext, associated: Associated) -> Ciphertext {
+    permit write role 1;
+    seal(secret(Key, aes_key), open(secret(Key, aes_key), cipher, associated), associated)
+}
+crypto password_record() -> PasswordHash {
+    permit write role 1;
+    password_hash(secret(Key, password))
+}
+crypto password_valid(stored: PasswordHash) -> Bool {
+    permit write role 1;
+    password_verify(secret(Key, password), stored)
+}

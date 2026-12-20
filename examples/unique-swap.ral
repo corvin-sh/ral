@@ -1,0 +1,43 @@
+// A multi-row exchange preserves final UNIQUE and composite foreign keys.
+type Code = Int[1, 3];
+type ItemId = Int[0, 10];
+table Items {
+    version 1;
+    value: Code;
+    unique (value);
+    unique (id, value);
+    audit;
+}
+table Links {
+    version 1;
+    item_id: ItemId;
+    value: Code;
+    foreign (item_id, value) references Items (id, value);
+    audit;
+}
+keyed transaction plain_swap(left: Items, right: Items)() {
+    require distinct: left.value != right.value;
+    preserve total: left.value + right.value;
+    set left.value = right.value;
+    set right.value = left.value;
+}
+keyed transaction exchange(left: Items, right: Items, first: Links, second: Links)() {
+    require distinct: left.value != right.value;
+    preserve total: left.value + right.value;
+    set left.value = right.value;
+    set right.value = left.value;
+    set first.value = right.value;
+    set second.value = left.value;
+}
+keyed transaction orphan(left: Items, right: Items)() {
+    require distinct: left.value != right.value;
+    preserve total: left.value + right.value;
+    set left.value = right.value;
+    set right.value = left.value;
+}
+keyed transaction advance(left: Items, right: Items)() {
+    require distinct: left.value != right.value;
+    require room: right.value < 3;
+    set left.value = right.value;
+    set right.value = right.value + 1;
+}

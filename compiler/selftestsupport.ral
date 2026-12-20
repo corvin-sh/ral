@@ -1,0 +1,22 @@
+module SelftestSupport;
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+// Each successful call represents one executed semantic assertion, not a
+// source-pattern check. Failure propagates before any success receipt.
+pub fn expect(condition: Bool, message: &Bytes) -> Int {
+    if !condition { return fail[Int](message); }
+    return 1;
+}
+
+pub fn record(name: &Bytes, checks: Int) -> Int {
+    if checks < 1 { return fail[Int]("internal case executed no assertions"); }
+    let quoted: Bytes = Buffers.quote_json(name, 1024);
+    let count: Bytes = Numbers.format_i64(checks, 20);
+    write("{\"case\":");
+    write(&quoted);
+    write(",\"passed\":true,\"checks\":");
+    write(&count);
+    write("}\n");
+    return 1;
+}

@@ -1,0 +1,23 @@
+module Diagnostics;
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+// Byte offsets are zero-based; length is a byte count; line is one-based.
+// The owner of the source keeps its Bytes alive while spans are used.
+pub record Span { start: Int; length: Int; line: Int; }
+
+// Deterministic "path:line: message" with no source excerpt, ambient state,
+// implicit newline or hidden allocation of the caller's source. The caller
+// supplies both path and message; total output capacity is checked.
+pub fn render(path: &Bytes, line: Int, message: &Bytes, cap: Int) -> Bytes {
+    if line < 1 { return fail[Bytes]("diagnostic line must be positive"); } else {}
+    let digits: Bytes = Numbers.format_i64(line, 19);
+    let out: Bytes = bytes(cap);
+    Buffers.append(&mut out, path);
+    push_to(&mut out, 58);
+    Buffers.append(&mut out, &digits);
+    push_to(&mut out, 58);
+    push_to(&mut out, 32);
+    Buffers.append(&mut out, message);
+    return out;
+}

@@ -1,0 +1,36 @@
+// Start-here example 2 of 5. A table with a named invariant (stock + reserved
+// == total) and a transition guarded by `require` clauses. The compiler proves
+// that every accepted reserve keeps each field in range and the invariant true.
+// Remove `require enough` and the program is rejected: see
+// rejected/contracts/oversell.ral. Run it with examples/inventory/demo.sh.
+// Each reserve is a fresh, atomic read/check/write of one inventory row.
+type Quantity = Int[0, 1000000];
+enum Status { Open, Closed }
+
+fn remaining(x: Quantity, y: Quantity) -> Quantity {
+  if x >= y { x - y } else { 0 }
+}
+
+fn is_open(s: Status) -> Bool {
+  match s { Status.Open => true, Status.Closed => false }
+}
+
+table Inventory {
+  stock: Quantity;
+  reserved: Quantity;
+  total: Quantity;
+  status: Status;
+  enabled: Bool;
+  invariant conservation: row.stock + row.reserved == row.total;
+  transition reserve(q: Quantity) {
+    require enabled: row.enabled;
+    require positive: q > 0;
+    require open: is_open(row.status);
+    require enough: row.stock >= q;
+    set stock = remaining(row.stock, q);
+    set reserved = row.reserved + q;
+  }
+  transition close() {
+    set status = Status.Closed;
+  }
+}

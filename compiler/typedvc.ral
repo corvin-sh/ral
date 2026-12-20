@@ -1,0 +1,241 @@
+module TypedVc;
+import "compiler/ast.ral";
+import "stdlib/buffers.ral";
+import "stdlib/encoding.ral";
+import "stdlib/numbers.ral";
+import "stdlib/symbols.ral";
+
+// Query terms in Verify are prefix Bytes. Reify individual expressions while
+// the positive claim, binder environment and premises are still separate.
+// Never infer a domain from solver output or read a serialized solver script.
+pub record State { enabled: Bool; nodes: Symbols.Table; queries: Bytes; }
+pub fn start(enabled: Bool) -> State {
+    if !enabled { return State{enabled:false,nodes:Symbols.new(0,0),queries:bytes(0)}; }
+    return State{enabled:true,nodes:Symbols.new(65536,4194304),queries:bytes(8388608)};
+}
+fn add(out: &mut Bytes, text: &Bytes) -> Int { return Buffers.append(out,text); }
+fn quote(out: &mut Bytes, text: &Bytes) -> Int {
+    return add(out,&Buffers.quote_json(text,length(text)*6+2));
+}
+fn number(out: &mut Bytes, n: Int) -> Int { return add(out,&Numbers.format_i64(n,21)); }
+fn comma(out: &mut Bytes, i: Int) -> Int {
+    if i > 0 { return push_to(out,44); }
+    return 0;
+}
+fn space(c: Int) -> Bool { return c == 32 || c == 10 || c == 13 || c == 9; }
+record Cursor { pos: Int; }
+fn token(text: &Bytes, cursor: &mut Cursor) -> Bytes {
+    for i in 0..length(text)-cursor.pos {
+        if !space(get(text,cursor.pos)) { break; }
+        cursor.pos=cursor.pos+1;
+    }
+    let begin: Int = cursor.pos;
+    if begin == length(text) { return ""; }
+    cursor.pos=begin+1;
+    if get(text,begin) != 40 && get(text,begin) != 41 {
+        for i in 0..length(text)-cursor.pos {
+            let c: Int = get(text,cursor.pos);
+            if space(c) || c == 40 || c == 41 { break; }
+            cursor.pos=cursor.pos+1;
+        }
+    } else {}
+    return slice(text,begin,cursor.pos-begin,cursor.pos-begin);
+}
+record Frame { op: Bytes; base: Int; }
+record Ref { id: Int; prop: Bool; }
+pub record Scope { names: Symbols.Table; boolean: Seq[Bool]; }
+pub fn scope(count: Int) -> Scope {
+    return Scope{names:Symbols.new(count,count*64),boolean:seq[Bool](count)};
+}
+fn application(node: &mut Bytes, op: &Bytes, args: &mut Seq[Ref], arity: Int) -> Bool {
+    let variadic: Bool = equal(op,"and") || equal(op,"or");
+    let logical: Bool = equal(op,"not") || variadic;
+    let arithmetic: Bool = equal(op,"+") || equal(op,"-");
+    let conditional: Bool = equal(op,"ite");
+    let equality: Bool = equal(op,"=");
+    if !logical && !arithmetic && !conditional && !equality && !equal(op,"<") && !equal(op,">") &&
+       !equal(op,"<=") && !equal(op,">=") { return fail[Bool]("typed VC: unsupported operator"); }
+    if variadic {
+        if arity < 1 { return fail[Bool]("typed VC: empty connective"); }
+    } else if conditional {
+        if arity != 3 { return fail[Bool]("typed VC: conditional arity"); }
+    } else if (arity != 2 && !(arity == 1 && (equal(op,"not") || equal(op,"-")))) ||
+       (equal(op,"not") && arity != 1) { return fail[Bool]("typed VC: unsupported arity"); }
+    let operand_prop: Bool = logical || ((conditional || equality) && at(args,length(args)-1).prop);
+    let output_prop: Bool = !arithmetic && (!conditional || operand_prop);
+    if output_prop { add(node,"[\"Prop\","); } else { add(node,"[\"Int\","); }
+    quote(node,op);
+    for i in 0..arity {
+        let index: Int = length(args)-arity+i;
+        if at(args,index).prop != (operand_prop || (conditional && i == 0)) { return fail[Bool]("typed VC: operand sort"); }
+        add(node,","); number(node,at(args,index).id);
+    }
+    for i in 0..arity { pop[Ref](args); }
+    return output_prop;
+}
+fn formula(nodes: &mut Symbols.Table, env: &Scope, text: &Bytes) -> Int {
+    let frames: Seq[Frame] = seq[Frame](127);
+    let args: Seq[Ref] = seq[Ref](256);
+    let cursor: Cursor = Cursor{pos:0};
+    for step in 0..length(text)+1 {
+        let atom: Bytes = token(text,&mut cursor);
+        if length(atom) == 0 { break; }
+        if equal(&atom,"(") {
+            if length(frames) >= 126 { return fail[Int]("typed VC: expression depth"); }
+            append_to[Frame](&mut frames,Frame{op:token(text,&mut cursor),base:length(args)});
+            continue;
+        }
+        let node: Bytes = bytes(length(atom)*6+96);
+        let prop: Bool = false;
+        if equal(&atom,")") {
+            let frame: Frame = pop[Frame](&mut frames);
+            let count: Int = length(args)-frame.base;
+            // Node IDs are below 65536. Long path conjunctions preserve all arguments.
+            if count > 12 { node=bytes(32+6*count); } else {}
+            prop=application(&mut node,&frame.op,&mut args,count);
+        } else if equal(&atom,"true") || equal(&atom,"false") {
+            prop=true; add(&mut node,"[\"Prop\",\"bool\","); add(&mut node,&atom);
+        } else {
+            if get(&atom,0) >= 48 && get(&atom,0) <= 57 {
+                for i in 0..length(atom) {
+                    if get(&atom,i) < 48 || get(&atom,i) > 57 { return fail[Int]("typed VC: invalid literal"); }
+                }
+                add(&mut node,"[\"Int\",\"lit\",");
+            } else {
+                match Symbols.find(&env.names,&atom,0,length(atom)) {
+                    Option.None => { return fail[Int]("typed VC: undeclared variable"); },
+                    Option.Some(id) => { prop=at(&env.boolean,id); }
+                }
+                if prop { add(&mut node,"[\"Prop\",\"var\","); } else { add(&mut node,"[\"Int\",\"var\","); }
+            }
+            quote(&mut node,&atom);
+        }
+        add(&mut node,"]");
+        let id: Int = Symbols.intern(nodes,&node,0,length(node));
+        append_to[Ref](&mut args,Ref{id:id,prop:prop});
+    }
+    if length(frames) != 0 || length(args) != 1 || !at(&args,0).prop { return fail[Int]("typed VC: expected proposition"); }
+    return at(&args,0).id;
+}
+
+pub fn begin(state: &mut State, id: Int, label: &Bytes) -> Int {
+    comma(&mut state.queries,id-1); add(&mut state.queries,"{\"id\":"); number(&mut state.queries,id);
+    add(&mut state.queries,",\"label\":"); quote(&mut state.queries,label);
+    return add(&mut state.queries,",\"binders\":[");
+}
+pub fn binder(state: &mut State, env: &mut Scope, symbol: &Bytes, source: &Bytes, ty: Int) -> Int {
+    let index: Int = length(env.boolean);
+    if ty < 0 || Symbols.intern(&mut env.names,symbol,0,length(symbol)) != index { return fail[Int]("typed VC: invalid binder"); }
+    append_to[Bool](&mut env.boolean,ty == 0);
+    comma(&mut state.queries,index); add(&mut state.queries,"{\"symbol\":"); quote(&mut state.queries,symbol);
+    add(&mut state.queries,",\"source\":"); quote(&mut state.queries,source);
+    if ty == 0 { return add(&mut state.queries,",\"sort\":\"Bool\",\"type\":null}"); }
+    add(&mut state.queries,",\"sort\":\"Int\",\"type\":"); number(&mut state.queries,ty-1);
+    return add(&mut state.queries,"}");
+}
+pub fn claim(state: &mut State, names: &Scope, premises: &Seq[Bytes], goal: &Option[Bytes]) -> Int {
+    add(&mut state.queries,"],\"premises\":[");
+    for i in 0..length(premises) {
+        let ref_id: Int = formula(&mut state.nodes,names,at(premises,i));
+        comma(&mut state.queries,i); number(&mut state.queries,ref_id);
+    }
+    match goal {
+        Option.None => { add(&mut state.queries,"],\"kind\":\"exists\",\"goal\":null"); },
+        Option.Some(term) => {
+            let ref_id: Int = formula(&mut state.nodes,names,term);
+            add(&mut state.queries,"],\"kind\":\"forall\",\"goal\":"); number(&mut state.queries,ref_id);
+        }
+    }
+    return 0;
+}
+fn expect(text: &Bytes, cursor: &mut Cursor, wanted: &Bytes) -> Int {
+    if !equal(&token(text,cursor),wanted) { return fail[Int]("typed VC: malformed model"); }
+    return 0;
+}
+// Z3 is free to reorder its definitions. Require exactly one literal per
+// original binder and restore declaration order, including negative i64::MIN.
+pub fn witness(state: &mut State, env: &Scope, model: &Bytes) -> Int {
+    let cursor: Cursor = Cursor{pos:0};
+    expect(model,&mut cursor,"sat"); expect(model,&mut cursor,"(");
+    let values: Seq[Bytes] = seq[Bytes](length(env.boolean));
+    for i in 0..length(env.boolean) { append_to[Bytes](&mut values,bytes(0)); }
+    for i in 0..length(values) {
+        expect(model,&mut cursor,"("); expect(model,&mut cursor,"define-fun");
+        let symbol: Bytes = token(model,&mut cursor);
+        let index: Int = 0;
+        match Symbols.find(&env.names,&symbol,0,length(symbol)) {
+            Option.None => { return fail[Int]("typed VC: unknown SAT variable"); }, Option.Some(id) => { index=id; }
+        }
+        if length(at(&values,index)) != 0 { return fail[Int]("typed VC: duplicate SAT variable"); }
+        expect(model,&mut cursor,"("); expect(model,&mut cursor,")");
+        if at(&env.boolean,index) {
+            expect(model,&mut cursor,"Bool");
+            let truth: Bytes = token(model,&mut cursor);
+            if !equal(&truth,"true") && !equal(&truth,"false") { return fail[Int]("typed VC: invalid SAT Bool"); }
+            set_at[Bytes](&mut values,index,truth);
+            expect(model,&mut cursor,")");
+            continue;
+        }
+        expect(model,&mut cursor,"Int");
+        let atom: Bytes = token(model,&mut cursor);
+        let value: Bytes = bytes(21);
+        if equal(&atom,"(") {
+            expect(model,&mut cursor,"-"); add(&mut value,"-"); add(&mut value,&token(model,&mut cursor));
+            expect(model,&mut cursor,")");
+        } else { add(&mut value,&atom); }
+        expect(model,&mut cursor,")");
+        match Numbers.parse_i64(&value) {
+            Result.Err(_) => { return fail[Int]("typed VC: invalid SAT integer"); },
+            Result.Ok(n) => { set_at[Bytes](&mut values,index,Numbers.format_i64(n,21)); }
+        }
+    }
+    expect(model,&mut cursor,")"); expect(model,&mut cursor,"");
+    add(&mut state.queries,",\"witness\":[");
+    for i in 0..length(values) { comma(&mut state.queries,i); add(&mut state.queries,at(&values,i)); }
+    return add(&mut state.queries,"]");
+}
+pub fn finish(state: &mut State, script: &Bytes) -> Int {
+    add(&mut state.queries,",\"query_sha256\":"); quote(&mut state.queries,&Encoding.hex(&sha256(script)));
+    return add(&mut state.queries,"}");
+}
+fn inventory(out: &mut Bytes, program: &Ast.Program) -> Int {
+    for i in 0..length(program.types) {
+        comma(out,i); add(out,"{\"name\":");
+        quote(out,&Ast.text(program,&at(&program.types,i).name,at(&program.types,i).name.length));
+        add(out,",\"line\":"); number(out,at(&program.types,i).line); add(out,",\"shape\":{");
+        let supported: Bool = false;
+        match at(&program.types,i).shape {
+            Ast.TypeShape.Range(bounds) => {
+                supported=true;
+                add(out,"\"range\":["); number(out,bounds.min); add(out,","); number(out,bounds.max);
+            },
+            Ast.TypeShape.Enum(cases) => {
+                supported=true;
+                add(out,"\"enum\":[");
+                for j in 0..length(cases) { comma(out,j); quote(out,&Ast.text(program,at(cases,j),at(cases,j).length)); }
+            },
+            Ast.TypeShape.Decimal(_) => {}, Ast.TypeShape.BigInt(_) => {}, Ast.TypeShape.Text(_) => {},
+            Ast.TypeShape.Bytes(_) => {}, Ast.TypeShape.Secret(_) => {}, Ast.TypeShape.Option(_) => {},
+            Ast.TypeShape.Result(_) => {}, Ast.TypeShape.Record(_) => {}, Ast.TypeShape.Collection(_) => {},
+            Ast.TypeShape.Variant(_) => {}
+        }
+        if !supported { return fail[Int]("typed VC: expected integer ranges and closed enums"); }
+        add(out,"]}}");
+    }
+    return 0;
+}
+pub fn publish(state: &State, program: &Ast.Program, path: &Bytes) -> Int {
+    if length(state.queries) == 0 { return fail[Int]("typed VC: empty inventory"); }
+    let out: Bytes = bytes(16777216);
+    add(&mut out,"{\"schema\":\"ral.typed-vc.self-hosted.v1\",\"source_sha256\":");
+    quote(&mut out,&Encoding.hex(&sha256(&program.source)));
+    add(&mut out,",\"compiler_sha256\":"); quote(&mut out,&Encoding.hex(&host_self_sha256()));
+    add(&mut out,",\"types\":["); inventory(&mut out,program);
+    add(&mut out,"],\"nodes\":[");
+    for i in 0..length(state.nodes.starts) {
+        comma(&mut out,i);
+        Buffers.append_range(&mut out,&state.nodes.pool,at(&state.nodes.starts,i),at(&state.nodes.sizes,i));
+    }
+    add(&mut out,"],\"queries\":["); add(&mut out,&state.queries); add(&mut out,"]}\n");
+    return host_write_new(path,&out);
+}

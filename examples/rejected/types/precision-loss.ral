@@ -1,0 +1,2 @@
+type Usd = Decimal[2, 0, 10000];
+fn wrong() -> Usd { decimal[Usd](12.345) }

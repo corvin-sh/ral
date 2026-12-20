@@ -1,0 +1,18 @@
+// Native transfer owns the two file handles and a bounded buffer in a worker.
+// BINARY transfer Bulk INPUT NEW_OUTPUT [CANCEL_AFTER_ACCEPTED_BYTES]
+// Completion is reported only after EOF, all bytes accepted, and flush.
+stream Bulk[4096] {
+  borrow transfer as view;
+  release view;
+  move transfer to worker;
+  finish worker;
+}
+
+stream CancelImmediately[32] {
+  move transfer to worker;
+  cancel worker;
+}
+
+stream CloseWithoutMove[32] {
+  close transfer;
+}

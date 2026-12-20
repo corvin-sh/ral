@@ -1,0 +1,22 @@
+module ProofNative;
+import "stdlib/cursor.ral";
+
+// Input: one initial byte, an index, then the replacement byte.
+// A successful patch at index zero writes exactly one replacement byte.
+record Output { data: Seq[Int]; }
+
+fn patch(cursor: &mut Cursor.Cursor, out: &mut Output) -> Int {
+    append_to[Int](&mut out.data,Cursor.read(cursor));
+    return set_at[Int](&mut out.data,Cursor.read(cursor),Cursor.read(cursor));
+}
+
+pub fn main() -> Int {
+    let cursor: Cursor.Cursor = Cursor.new(read(3));
+    let out: Output = Output {data:seq[Int](1)};
+    let size: Int = patch(&mut cursor,&mut out);
+    if Cursor.remaining(&cursor) != 0 || size != 1 { return 2; } else { }
+    let result: Bytes = bytes(1);
+    push_to(&mut result,at(out.data,0));
+    write(&result);
+    return 0;
+}

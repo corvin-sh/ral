@@ -1,0 +1,77 @@
+// Compound values share one nominal typed table ABI across routes, batch and queries.
+type Count = Int[0, 100];
+type Label = Text[128];
+type Payload = Bytes[128];
+type Owner = Int[0, 100];
+type Money = Decimal[2, 0, 100000];
+type Large = BigInt[128];
+record Detail {
+    label: Label;
+    bytes: Payload;
+    used: Count;
+    limit: Count;
+    invariant capacity: value.used <= value.limit;
+}
+variant State { Pending, Ready(Detail) }
+
+table Documents {
+    version 4;
+    label: Label;
+    detail: Detail;
+    state: State;
+    price: Money;
+    amount: Large;
+    unique (label);
+    audit;
+}
+table Links {
+    version 4;
+    label: Label;
+    payload: Payload;
+    count: Count;
+    foreign (label) references Documents (label);
+}
+table Vault {
+    version 4;
+    owner_id: Owner;
+    detail: Detail;
+    owned by owner_id;
+}
+query vault_page on Vault {
+    project (id, detail);
+    order (id);
+    limit 1;
+    cardinality many;
+}
+
+query link_page on Links {
+    join Documents;
+    project (a.id, a.payload, b.detail, b.state);
+    order (a.id);
+    limit 1;
+    cardinality many;
+    aggregate count;
+}
+query document_by_label on Documents {
+    filter label;
+    project (id, detail, state);
+    order (id);
+    limit 1;
+    cardinality optional;
+}
+query document_by_detail on Documents {
+    filter detail;
+    project (id, label);
+    order (id);
+    limit 1;
+    cardinality optional;
+}
+query document_by_amount on Documents {
+    filter amount;
+    project (id, price, amount);
+    order (price);
+    limit 1;
+    cardinality optional;
+}
+route create_v1 { method: POST; table: Documents; version: 1; format: json; body_limit: 2048; }
+route read_v1 { method: GET; table: Documents; version: 1; format: json; }

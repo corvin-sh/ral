@@ -1,0 +1,13 @@
+module LibraryCapacity;
+import "stdlib/symbols.ral";
+
+// Build succeeds; running must fail with "symbol text capacity exhausted".
+// Capacity errors are operational failures, never an ID alias or false hit.
+pub fn main() -> Int {
+    let table: Symbols.Table = Symbols.new(2, 1);
+    let first: Bytes = "a";
+    let second: Bytes = "f";
+    Symbols.intern(&mut table, &first, 0, 1);
+    Symbols.intern(&mut table, &second, 0, 1);
+    return 0;
+}

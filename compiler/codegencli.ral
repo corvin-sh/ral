@@ -1,0 +1,225 @@
+module CodegenCli;
+import "compiler/ast.ral";
+import "compiler/codegentypes.ral";
+import "stdlib/buffers.ral";
+
+// This module emits the generated program's command-line entry points. It does
+// not execute any of them in the compiler, or call another code generator.
+fn missing(program: &Ast.Program, prefix: &Bytes, name: &Ast.Span) -> Bytes {
+    let message: Bytes = bytes(8192);
+    Buffers.append(&mut message,prefix);
+    CodegenTypes.add_name(program,&mut message,name);
+    return message;
+}
+
+fn collection_range(program: &Ast.Program, name: &Ast.Span, out: &mut Bytes) -> Result[Int,Bytes] {
+    let found: Int = -1;
+    for i in 0..length(program.types) {
+        if found<0 && CodegenTypes.equal_name(program,name,&at(program.types,i).name) { found=i; } else {}
+    }
+    if found < 0 {
+        return err[Int,Bytes](missing(program,"unknown collection element type ",name));
+    } else {}
+    match at(program.types,found).shape {
+        Ast.TypeShape.Range(range) => {
+            Buffers.append(&mut out,"(");CodegenTypes.add_number(&mut out,range.min);
+            Buffers.append(&mut out,", ");CodegenTypes.add_number(&mut out,range.max);
+            Buffers.append(&mut out,")");
+        },
+        Ast.TypeShape.Decimal(shape) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.BigInt(bits) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Text(shape) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Bytes(shape) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Secret(shape) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Enum(cases) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Option(payload) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Result(pair) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Record(record) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Collection(shape) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));},
+        Ast.TypeShape.Variant(cases) => {return err[Int,Bytes](missing(program,"unsupported collection element type ",name));}
+    }
+    return ok[Int,Bytes](0);
+}
+
+fn collection_kind(kind: Int, out: &mut Bytes) -> Result[Int,Bytes] {
+    if kind==1 {Buffers.append(&mut out,"Seq");}
+    else if kind==2 {Buffers.append(&mut out,"Set");}
+    else if kind==3 {Buffers.append(&mut out,"Map");}
+    else {return err[Int,Bytes]("invalid collection kind during lowering");}
+    return ok[Int,Bytes](0);
+}
+fn collection_op(op: Int, out: &mut Bytes) -> Result[Int,Bytes] {
+    if op==1 {Buffers.append(&mut out,"Add");}
+    else if op==2 {Buffers.append(&mut out,"Remove");}
+    else if op==3 {Buffers.append(&mut out,"Find");}
+    else if op==4 {Buffers.append(&mut out,"Filter");}
+    else if op==5 {Buffers.append(&mut out,"SortAsc");}
+    else if op==6 {Buffers.append(&mut out,"SortDesc");}
+    else if op==7 {Buffers.append(&mut out,"Group");}
+    else if op==8 {Buffers.append(&mut out,"Join");}
+    else if op==9 {Buffers.append(&mut out,"Fold");}
+    else {return err[Int,Bytes]("invalid collection operation during lowering");}
+    return ok[Int,Bytes](0);
+}
+
+// Exactly the frozen Rust predicate, retaining original indices into functions.
+fn pure_result(program: &Ast.Program, function: &Ast.Function) -> Int {
+    if length(function.params)!=0 {return -1;} else {}
+    for i in 0..length(program.types) {
+        if CodegenTypes.equal_name(program,&function.result,&at(program.types,i).name) {
+            match at(program.types,i).shape {
+                Ast.TypeShape.Collection(shape) => {return i;},
+                Ast.TypeShape.Range(shape) => {return i;},
+                Ast.TypeShape.Option(payload) => {
+                    for j in 0..length(program.types) {
+                        if CodegenTypes.equal_name(program,payload,&at(program.types,j).name) {
+                            match at(program.types,j).shape {
+                                Ast.TypeShape.Range(shape) => {return i;},
+                                Ast.TypeShape.Enum(cases) => {return i;},
+                                Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+                                Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},
+                                Ast.TypeShape.Secret(shape)=>{},Ast.TypeShape.Option(ty)=>{},
+                                Ast.TypeShape.Result(pair)=>{},Ast.TypeShape.Record(record)=>{},
+                                Ast.TypeShape.Collection(shape)=>{},Ast.TypeShape.Variant(cases)=>{}
+                            }
+                        } else {}
+                    }
+                },
+                Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+                Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},
+                Ast.TypeShape.Secret(shape)=>{},Ast.TypeShape.Enum(cases)=>{},
+                Ast.TypeShape.Result(pair)=>{},Ast.TypeShape.Record(record)=>{},
+                Ast.TypeShape.Variant(cases)=>{}
+            }
+            return -1;
+        } else {}
+    }
+    return -1;
+}
+
+pub fn emit(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    if length(program.streams)!=0 {
+        Buffers.append(&mut out,"\nmod __ral_alloc {\n    use std::alloc::{GlobalAlloc, Layout, System};\n    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};\n    pub static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);\n    static LIVE: AtomicUsize = AtomicUsize::new(0);\n    pub static PEAK: AtomicUsize = AtomicUsize::new(0);\n    pub struct Measured;\n    unsafe impl GlobalAlloc for Measured {\n        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n            let ptr = System.alloc(layout);\n            if !ptr.is_null() { record(layout.size()); }\n            ptr\n        }\n        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {\n            let ptr = System.alloc_zeroed(layout);\n            if !ptr.is_null() { record(layout.size()); }\n            ptr\n        }\n        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {\n            LIVE.fetch_sub(layout.size(), Relaxed);\n            System.dealloc(ptr, layout);\n        }\n        unsafe fn realloc(&self, ptr: *mut u8, old: Layout, new: usize) -> *mut u8 {\n            let result = System.realloc(ptr, old, new);\n            if !result.is_null() {\n                LIVE.fetch_sub(old.size(), Relaxed);\n                record(new);\n            }\n            result\n        }\n    }\n    fn record(size: usize) {\n        ALLOCATIONS.fetch_add(1, Relaxed);\n        let live = LIVE.fetch_add(size, Relaxed) + size;\n        PEAK.fetch_max(live, Relaxed);\n    }\n}\n#[global_allocator]\nstatic __RAL_ALLOCATOR: __ral_alloc::Measured = __ral_alloc::Measured;\n");
+        Buffers.append(&mut out,"\nfn __ral_transfer(args: &[String]) -> Result<(), String> {\n    let stdout_transfer = args.get(1).is_some_and(|value| value == \"transfer-stdout\");\n    if !(stdout_transfer && args.len() == 4 || !stdout_transfer && (args.len() == 5 || args.len() == 6)) {\n        return Err(\"usage: BINARY transfer STREAM INPUT NEW_OUTPUT [CANCEL_AFTER_ACCEPTED_BYTES] | BINARY transfer-stdout STREAM INPUT\".into());\n    }\n    let (capacity, has_borrow, cancel_before_work, close_before_move) = match args[2].as_str() {\n");
+        for i in 0..length(program.streams) {
+            let borrowed: Bool = false;
+            let cancelled: Bool = false;
+            let closed: Bool = false;
+            for j in 0..length(at(program.streams,i).steps) {
+                let step: Int = at(at(program.streams,i).steps,j).kind;
+                if step==1 {borrowed=true;} else {}
+                if step==5 {cancelled=true;} else {}
+                if step==6 {closed=true;} else {}
+            }
+            Buffers.append(&mut out,"        ");
+            CodegenTypes.quote(program,&mut out,&at(program.streams,i).name);
+            Buffers.append(&mut out," => (");CodegenTypes.add_number(&mut out,at(program.streams,i).capacity);
+            Buffers.append(&mut out,"usize, ");
+            if borrowed {Buffers.append(&mut out,"true");} else {Buffers.append(&mut out,"false");}
+            Buffers.append(&mut out,", ");
+            if cancelled {Buffers.append(&mut out,"true");} else {Buffers.append(&mut out,"false");}
+            Buffers.append(&mut out,", ");
+            if closed {Buffers.append(&mut out,"true");} else {Buffers.append(&mut out,"false");}
+            Buffers.append(&mut out,"),\n");
+        }
+        Buffers.append(&mut out,"        _ => return Err(\"unknown stream declaration\".into()),\n    };\n    let requested_cancel_after = args.get(5).map(|value| value.parse::<u64>()\n        .map_err(|_| \"invalid cancellation byte count\".to_string())).transpose()?;\n    let cancel_after = if cancel_before_work { Some(0) } else { requested_cancel_after };\n    let input = std::fs::File::open(&args[3]).map_err(|e| format!(\"input: {e}\"))?;\n    // New output only: a rejected invocation cannot truncate a previous file\n    // or inadvertently overwrite the input through a hard link or symlink.\n    let output: Box<dyn std::io::Write + Send> = if stdout_transfer {\n        Box::new(std::io::stdout())\n    } else {\n        Box::new(std::fs::OpenOptions::new().write(true).create_new(true)\n            .open(&args[4]).map_err(|e| format!(\"new output: {e}\"))?)\n    };\n    let allocations_before = __ral_alloc::ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed);\n    let transfer = ral_runtime::stream::OwnedTransfer::new(input, output, capacity)\n        .map_err(|e| format!(\"stream allocation: {e}\"))?;\n    if has_borrow {\n        // The RAL `borrow transfer as view; release view;` pair is lexical:\n        // this &[u8] cannot be carried into the worker after moving transfer.\n        let view = transfer.pending();\n        let _ = view.len();\n    }\n    if close_before_move {\n        let counts = transfer.cancel();\n        return Err(format!(\"stream closed before transfer (read {}, accepted {})\",\n            counts.read, counts.accepted));\n    }\n    let request = ral_runtime::scope::RequestScope::new(\n        std::time::Duration::from_secs(300), \"ral-transfer\".to_owned());\n    let response = request.transfer_to_response().map_err(|e| format!(\"scope transfer: {e:?}\"))?;\n    let worker = transfer.spawn_with_scope(response, cancel_after)\n        .map_err(|e| format!(\"stream worker spawn: {e}\"))?;\n    // Explicitly transferring the post-request resource owner means dropping\n    // the request scope must not cancel accepted response/worker I/O.\n    drop(request);\n    let (outcome, same_owner_buffer) = worker.join_measured().map_err(|e| e.to_string())?;\n    let counts = outcome.map_err(|e| e.to_string())?;\n    if stdout_transfer { return Ok(()); }\n    println!(\"read={} accepted={} completed=true owner_buffer_address_preserved={} allocations={} process_peak_live_heap_bytes={}\",\n        counts.read, counts.accepted, same_owner_buffer,\n        __ral_alloc::ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed) - allocations_before,\n        __ral_alloc::PEAK.load(std::sync::atomic::Ordering::Relaxed));\n    Ok(())\n}\n");
+    } else {}
+    if length(program.collections)!=0 {
+        Buffers.append(&mut out,"\nfn __ral_collect(args: &[String]) -> Result<(), String> {\n    if !(args.len() == 4 || args.len() == 5) {\n        return Err(\"usage: BINARY collect COLLECTION JSON_INPUT [JSON_RIGHT_MAP]\".into());\n    }\n    use ral_runtime::collection::{Spec, Kind, Op};\n    let spec = match args[2].as_str() {\n");
+        for i in 0..length(program.collections) {
+            Buffers.append(&mut out,"        ");
+            CodegenTypes.quote(program,&mut out,&at(program.collections,i).name);
+            Buffers.append(&mut out," => Spec { kind: Kind::");
+            match collection_kind(at(program.collections,i).kind,&mut out) {
+                Result.Ok(n)=>{},Result.Err(error)=>{return err[Int,Bytes](error);}
+            }
+            Buffers.append(&mut out,", op: Op::");
+            match collection_op(at(program.collections,i).op,&mut out) {
+                Result.Ok(n)=>{},Result.Err(error)=>{return err[Int,Bytes](error);}
+            }
+            Buffers.append(&mut out,", key: ");
+            match collection_range(program,&at(program.collections,i).key,&mut out) {
+                Result.Ok(n)=>{},Result.Err(error)=>{return err[Int,Bytes](error);}
+            }
+            Buffers.append(&mut out,", value: ");
+            match at(program.collections,i).value {
+                Option.Some(value) => {
+                    Buffers.append(&mut out,"Some(");
+                    match collection_range(program,value,&mut out) {
+                        Result.Ok(n)=>{},Result.Err(error)=>{return err[Int,Bytes](error);}
+                    }
+                    Buffers.append(&mut out,")");
+                },
+                Option.None => {Buffers.append(&mut out,"None");}
+            }
+            Buffers.append(&mut out,", capacity: ");
+            CodegenTypes.add_number(&mut out,at(program.collections,i).capacity);
+            Buffers.append(&mut out,", args: &[");
+            for j in 0..length(at(program.collections,i).args) {
+                if j!=0 {Buffers.append(&mut out,", ");} else {}
+                CodegenTypes.add_number(&mut out,at(at(program.collections,i).args,j));
+            }
+            Buffers.append(&mut out,"] },\n");
+        }
+        Buffers.append(&mut out,"        _ => return Err(\"unknown collection declaration\".into()),\n    };\n    ral_runtime::collection::run(&spec, &args[3], args.get(4).map(String::as_str))\n}\n");
+    } else {}
+    let has_collection_value: Bool = false;
+    for t in 0..length(program.types) {
+        match at(program.types,t).shape {
+            Ast.TypeShape.Collection(shape)=>{has_collection_value=true;},
+            Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+            Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+            Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Option(payload)=>{},Ast.TypeShape.Result(pair)=>{},
+            Ast.TypeShape.Record(shape)=>{},Ast.TypeShape.Variant(cases)=>{}
+        }
+    }
+    let pure: Bool = false;
+    if has_collection_value {
+        for i in 0..length(program.functions) {
+            if pure_result(program,&at(program.functions,i))>=0 {pure=true;break;} else {}
+        }
+    } else {}
+    if pure {
+        Buffers.append(&mut out,"fn __ral_evaluate(args: &[String]) -> Result<(), String> {\nif args.len() != 3 { return Err(\"usage: BINARY evaluate PURE_FUNCTION\".into()); }\nmatch args[2].as_str() {\n");
+        for i in 0..length(program.functions) {
+            let result: Int = pure_result(program,&at(program.functions,i));
+            if result>=0 {
+                CodegenTypes.quote(program,&mut out,&at(program.functions,i).name);
+                Buffers.append(&mut out," => ");
+                match at(program.types,result).shape {
+                    Ast.TypeShape.Option(payload) => {
+                        Buffers.append(&mut out,"{ let encoded = match f");
+                        CodegenTypes.add_number(&mut out,i);
+                        Buffers.append(&mut out,"() { U");CodegenTypes.add_number(&mut out,result);
+                        Buffers.append(&mut out,"::C0 => (0i64, 0i64), U");CodegenTypes.add_number(&mut out,result);
+                        Buffers.append(&mut out,"::C1(value) => (1i64, value) }; ral_runtime::collection::emit_pure(&encoded) },\n");
+                    },
+                    Ast.TypeShape.Range(shape) => {
+                        Buffers.append(&mut out,"ral_runtime::collection::emit_pure(&f");CodegenTypes.add_number(&mut out,i);Buffers.append(&mut out,"()),\n");
+                    },
+                    Ast.TypeShape.Collection(shape) => {
+                        Buffers.append(&mut out,"ral_runtime::collection::emit_pure(&f");CodegenTypes.add_number(&mut out,i);Buffers.append(&mut out,"()),\n");
+                    },
+                    Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+                    Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+                    Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Result(pair)=>{},
+                    Ast.TypeShape.Record(shape)=>{},Ast.TypeShape.Variant(cases)=>{}
+                }
+            } else {}
+        }
+        Buffers.append(&mut out,"_ => Err(\"unknown zero-argument pure function\".into()),\n}\n}\n");
+    } else {}
+    Buffers.append(&mut out,"fn main() { let args: Vec<String> = std::env::args().collect(); ");
+    if length(program.streams)!=0 {
+        Buffers.append(&mut out,"if args.get(1).is_some_and(|a| a == \"transfer\") { if let Err(error) = __ral_transfer(&args) { eprintln!(\"{error}\"); std::process::exit(1); } return; } ");
+        Buffers.append(&mut out,"if args.get(1).is_some_and(|a| a == \"transfer-stdout\") { if let Err(error) = __ral_transfer(&args) { eprintln!(\"{error}\"); std::process::exit(1); } return; } ");
+    } else {}
+    if length(program.collections)!=0 {
+        Buffers.append(&mut out,"if args.get(1).is_some_and(|a| a == \"collect\") { if let Err(error) = __ral_collect(&args) { eprintln!(\"{error}\"); std::process::exit(1); } return; } ");
+    } else {}
+    if pure {
+        Buffers.append(&mut out,"if args.get(1).is_some_and(|a| a == \"evaluate\") { if let Err(error) = __ral_evaluate(&args) { eprintln!(\"{error}\"); std::process::exit(1); } return; } ");
+    } else {}
+    Buffers.append(&mut out,"if let Err(error) = ral_runtime::run_application(&APPLICATION) { eprintln!(\"{error}\"); std::process::exit(1); } }\n");
+    return ok[Int,Bytes](0);
+}

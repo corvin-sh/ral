@@ -1,0 +1,90 @@
+// BINARY evaluate NAME for old concrete and new Param* native entry functions.
+// Collection constructors and operations are pure owned values, not CLI collect specs.
+type Item = Int[-5, 5];
+type Total = Int[-100, 100];
+type Key = Int[0, 9];
+type Count = Int[0, 5];
+type MaybeItem = Option[Item];
+type Numbers = Seq[Item, 5];
+type UniqueNumbers = Set[Item, 5];
+type Index = Map[Key, Item, 5];
+type Groups = Map[Item, Count, 5];
+record JoinedRow { key: Key; left: Item; right: Item; }
+type JoinedRows = Seq[JoinedRow, 5];
+type SmallItem = Int[0, 1];
+type ManySmall = Seq[SmallItem, 5];
+type SmallGroups = Map[SmallItem, Count, 2];
+type PairSet = Set[SmallItem, 2];
+type WideNumbers = Seq[Item, 64];
+fn Original() -> Numbers { items[Numbers](3, -1, 3) }
+fn Sorted() -> Numbers { sort_asc(add(Original(), 2)) }
+fn Sum() -> Total { fold[Total](Sorted()) }
+fn Found() -> MaybeItem { find[MaybeItem](Sorted(), 2) }
+fn Unique() -> UniqueNumbers { remove(add(items[UniqueNumbers](3, -1), 2), 3) }
+fn Mapped() -> Index { add(items[Index]((2, -1), (1, 3)), 2, 4) }
+fn Lookup() -> MaybeItem { find[MaybeItem](Mapped(), 2) }
+fn Grouped() -> Groups { group[Groups](Sorted()) }
+fn Joined() -> JoinedRows { join[JoinedRows](Mapped(), items[Index]((2, 1), (3, -1))) }
+fn Missing() -> MaybeItem { find[MaybeItem](Original(), 4) }
+fn Filtered() -> Numbers { filter(remove(Original(), 3), -1) }
+fn MapFiltered() -> Index { filter(Mapped(), 1) }
+// Parameterized pure functions move the bounded native value; the entry
+// functions exercise different actual inputs without a collection wire ABI.
+fn SortedWithout(xs: Numbers, item: Item) -> Numbers { sort_desc(remove(xs, item)) }
+fn Ascending(xs: Numbers) -> Numbers { sort_asc(xs) }
+fn Keep(xs: Numbers, item: Item) -> Numbers { filter(xs, item) }
+fn Pick(condition: Bool, yes: Numbers, no: Numbers) -> Numbers {
+    if condition { yes } else { no }
+}
+fn FilterChoice(condition: Bool, yes: Numbers, no: Numbers, item: Item) -> Numbers {
+    filter(if condition { yes } else { no }, item)
+}
+fn InsertUnique(xs: UniqueNumbers, keep: Item, next: Item) -> UniqueNumbers {
+    add(filter(xs, keep), next)
+}
+fn UpdateIndex(xs: Index, keep: Key, next: Key, value: Item) -> Index {
+    add(filter(xs, keep), next, value)
+}
+fn LookupKey(xs: Index, key: Key) -> MaybeItem { find[MaybeItem](xs, key) }
+fn FoldNumbers(xs: Numbers) -> Total { fold[Total](xs) }
+fn CountGroups(xs: Numbers) -> Groups { group[Groups](xs) }
+fn JoinIndexes(left: Index, right: Index) -> JoinedRows { join[JoinedRows](left, right) }
+fn Construct(item: Item) -> Numbers { items[Numbers](item, 3) }
+fn DistinctItems(left: Item, right: Item) -> UniqueNumbers {
+    require distinct: left != right;
+    items[UniqueNumbers](left, right)
+}
+fn ParamDistinct() -> UniqueNumbers { DistinctItems(-2, 4) }
+fn GroupSmall(xs: ManySmall) -> SmallGroups { group[SmallGroups](xs) }
+fn ParamSmallGroups() -> SmallGroups {
+    GroupSmall(items[ManySmall](1, 1, 0, 1, 0))
+}
+fn InsertPair(xs: PairSet, key: SmallItem) -> PairSet { add(xs, key) }
+fn ParamPairFull() -> PairSet { InsertPair(items[PairSet](0, 1), 1) }
+fn ParamPairPartial() -> PairSet { InsertPair(items[PairSet](0), 1) }
+fn ParamSortOne() -> Numbers { SortedWithout(items[Numbers](3, -1, 3), 3) }
+fn ParamSortTwo() -> Numbers { SortedWithout(items[Numbers](2, -4), 0) }
+fn ParamAsc() -> Numbers { Ascending(items[Numbers](3, -1, 3)) }
+fn ParamKeep() -> Numbers { Keep(Construct(-2), -2) }
+fn ParamYes() -> Numbers { Pick(true, items[Numbers](1), items[Numbers](2)) }
+fn ParamNo() -> Numbers { Pick(false, items[Numbers](1), items[Numbers](2)) }
+fn ParamChoiceFilter() -> Numbers {
+    FilterChoice(false, items[Numbers](1), items[Numbers](2, 3, 2), 2)
+}
+fn ParamUnique() -> UniqueNumbers { InsertUnique(items[UniqueNumbers](-1, 4), 4, 2) }
+fn ParamIndex() -> Index { UpdateIndex(items[Index]((1, 3), (2, -1)), 2, 3, 5) }
+fn ParamFind() -> MaybeItem { LookupKey(items[Index]((1, 3), (2, -1)), 2) }
+fn ParamMissing() -> MaybeItem { LookupKey(items[Index]((1, 3)), 2) }
+fn ParamFold() -> Total { FoldNumbers(items[Numbers](-5, 3, 1)) }
+fn ParamGroups() -> Groups { CountGroups(items[Numbers](1, 2, 1)) }
+fn ParamJoin() -> JoinedRows {
+    JoinIndexes(items[Index]((1, -1), (2, 3)), items[Index]((2, 4), (3, 5)))
+}
+// Capacity-only programs remain valid beyond the bounded content-proof profile.
+fn WideItems(item: Item) -> WideNumbers {
+    items[WideNumbers](item, item, item, item, item, item, item, item, item)
+}
+fn PickWide(flag: Bool, left: WideNumbers, right: WideNumbers) -> WideNumbers {
+    if flag { left } else { right }
+}
+fn ParamWide() -> WideNumbers { PickWide(true, WideItems(3), items[WideNumbers](1, 2)) }

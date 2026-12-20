@@ -1,0 +1,9 @@
+type Number = Int[0, 10];
+enum Problem { Rejected }
+type Outcome = Result[Number, Problem];
+table Counter {
+    value: Number;
+    transition ignore(outcome: Outcome) {
+        set value = row.value;
+    }
+}

@@ -1,0 +1,101 @@
+module Assets;
+import "compiler/paths.ral";
+import "stdlib/encoding.ral";
+
+// Pinned native target runtime/proof data and the separately audited host ABI.
+// No compiler-stage implementation is loaded through this asset table.
+fn checked(path: &Bytes, expected: &Bytes) -> Bytes {
+    let content: Bytes = host_read(path, 16777216);
+    let hash: Bytes = sha256(&content);
+    let actual: Bytes = Encoding.hex(&hash);
+    if !equal(actual, expected) {
+        let message: Bytes = Paths.suffix(&"asset SHA256 mismatch: ", path);
+        return fail[Bytes](&message);
+    }
+    return content;
+}
+
+pub fn read(path: &Bytes) -> Bytes {
+    if equal(path, &"proofs/ScalarLowering.lean") { return checked(path, &"2fa7f16041eb3f86ed936f08f05084693368a046ec15706a345715dbeb5996ff"); }
+    if equal(path, &"proofs/lean-toolchain") { return checked(path, &"582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a"); }
+    if equal(path, &"proofs/certify.py") { return checked(path, &"e76ed01be3e7ccfbc070dd54a42519891da3e0b0dc67471c6c55c8d246887445"); }
+    if equal(path, &"runtime/src/lib.rs") { return checked(path, &"e09f9c347bde67b42ecffe95d937a88a4ae3607baa2d7364389cdf70c3565ffc"); }
+    if equal(path, &"runtime/src/auth.rs") { return checked(path, &"6fb7708f1f707220efd6c7c0f3079d2cb664c56241757d64ede403dc308332f7"); }
+    if equal(path, &"runtime/src/coordination.rs") { return checked(path, &"d80c59875456d7e9e5e9738343487db579754517fdfa436f6c5672ff1ea0a196"); }
+    if equal(path, &"runtime/src/collection.rs") { return checked(path, &"47178c5b79cb85872375fc2d3dec1a300d4524c09cfdfda16dbb7493a28099ad"); }
+    if equal(path, &"runtime/src/stream.rs") { return checked(path, &"204e297c529ca694a37e09f47b1e78b3daad3f641d15d31bf6ceab0f60414d80"); }
+    if equal(path, &"runtime/src/crypto.rs") { return checked(path, &"d1dbee8eddd951ce18ed77171c5eecab4e16558c525ec13f5f83dd0e2dc15869"); }
+    if equal(path, &"runtime/src/relational.rs") { return checked(path, &"e0d48f6ea2077d2f51232a5c320c05a95af4abd24ab9e031479f9c58709e4fc1"); }
+    if equal(path, &"runtime/src/relational/tests.rs") { return checked(path, &"3636e04f3d5deb9729ac6295415f0babc2bbb3155d0fb5a57027fd8fd4bd5b55"); }
+    if equal(path, &"runtime/src/multi.rs") { return checked(path, &"0a0bf512d540b8d8ab7e705ad7b08bb5f2018dc16d879e9e7756ca6dbfab3f29"); }
+    if equal(path, &"runtime/src/security.rs") { return checked(path, &"199fe8efe0730f1125a979f377089b355fee11926f57d1201be67e903e7ab28a"); }
+    if equal(path, &"runtime/src/secrets.rs") { return checked(path, &"b24b191142efeac0b65887e6427974a25387eaa017c5bc1416658a4091276130"); }
+    if equal(path, &"runtime/src/work.rs") { return checked(path, &"8af3be1ff9b6da87117ea56879b34ec65dd0615ca5b9c975fab8c50d275f82b9"); }
+    if equal(path, &"runtime/src/scope.rs") { return checked(path, &"2f9ba42bb596eef298229649a69825d84c703215d9b30bfb25d1fe7d74640c14"); }
+    if equal(path, &"runtime/src/outbound.rs") { return checked(path, &"1936968e8a2046194b18c87b6084a1991af49f7c7f4612c6e8fd2ed5fe56ec7e"); }
+    if equal(path, &"runtime/src/outbound/tests.rs") { return checked(path, &"b81df1f401e94c2f3a9e8eb4c959fbbc747c36b2e99686ae183b394ea480d986"); }
+    if equal(path, &"runtime/src/client_route.rs") { return checked(path, &"5e6135c71579cc97aa4d65d3aa2f814be28458f61dc02c9cfc139f906c14858f"); }
+    if equal(path, &"runtime/src/http_server.rs") { return checked(path, &"8ec9390bbe2a5151bf7f977d0fcdeecea243432eb6bb928bca04397551a536d8"); }
+    if equal(path, &"runtime/src/response_stream.rs") { return checked(path, &"9870be2b6d42ad9497e61f59a3d4e0be8fffb809a0c754556ad1ad7265a06264"); }
+    if equal(path, &"runtime/src/storage.rs") { return checked(path, &"55109a7f75b10e336f1fc7a342c1248e8e3b2aa3f3a3a2104e74d21fbb057c15"); }
+    if equal(path, &"runtime/src/evolution.rs") { return checked(path, &"1519cca9141066395c0d63ebc27a3d292f31e4530ae1d65cfb63a314c56e64fc"); }
+    if equal(path, &"runtime/src/restore.rs") { return checked(path, &"346d89e019d71caa9488618b56956532da06f7d3aee54078e09e2c025e544b22"); }
+    if equal(path, &"runtime/src/observability.rs") { return checked(path, &"258522817075587758c67dd6b9c75b5ea6cdb5d567c0a1620c4f33d3bf30e834"); }
+    if equal(path, &"runtime/src/protocol.rs") { return checked(path, &"bb3bcedd8266493836e156de50e67d0996f1cc6dd51fc175c8887f5756ce5e89"); }
+    if equal(path, &"runtime/src/typed_value.rs") { return checked(path, &"ba0139ba9b9d467624c40135950064489d65220b7ffbe9d05ccf3d8353d069b1"); }
+    if equal(path, &"runtime/src/protocol/typed.rs") { return checked(path, &"01bafb15b14957867337182605379921dd063043ba8465733f1fab554fd39c72"); }
+    if equal(path, &"runtime/src/runtime_application.rs") { return checked(path, &"93eaca442593643d05cf33d025ad8f1212f5d2af338808947048592c6297529e"); }
+    if equal(path, &"runtime/src/bigint.rs") { return checked(path, &"67727e4ae62c844390b4bd00e1e59ccd9a2c50629d819f437679c8a5f159e55e"); }
+    if equal(path, &"runtime/src/tests.rs") { return checked(path, &"ea1c2f4ced70c9183c0a44a3b95daf01c033705034a1c5c41236dc156d904337"); }
+    if equal(path, &"runtime/Cargo.toml") { return checked(path, &"701097ac2c2b3e66b231c82f74758b60ec523f3c58466ba3439e5737caf547a8"); }
+    if equal(path, &"src/core/host.rs") { return checked(path, &"c31068fa856b8208bc6039a24bd0dc74b9cad347c4c646eb654b9a0fead990a0"); }
+    return fail[Bytes]("asset path is not in the compiler source pin table");
+}
+
+fn copy(source: &Bytes, destination: &Bytes) -> Int {
+    let content: Bytes = Assets.read(source);
+    host_mkdir_parents(&Paths.parent(destination));
+    return host_write_new(destination, &content);
+}
+
+pub fn copy_runtime(directory: &Bytes) -> Int {
+    copy(&"runtime/src/lib.rs", &Paths.join(directory, &"runtime/src/lib.rs"));
+    copy(&"runtime/src/auth.rs", &Paths.join(directory, &"runtime/src/auth.rs"));
+    copy(&"runtime/src/coordination.rs", &Paths.join(directory, &"runtime/src/coordination.rs"));
+    copy(&"runtime/src/collection.rs", &Paths.join(directory, &"runtime/src/collection.rs"));
+    copy(&"runtime/src/stream.rs", &Paths.join(directory, &"runtime/src/stream.rs"));
+    copy(&"runtime/src/crypto.rs", &Paths.join(directory, &"runtime/src/crypto.rs"));
+    copy(&"runtime/src/relational.rs", &Paths.join(directory, &"runtime/src/relational.rs"));
+    copy(&"runtime/src/relational/tests.rs", &Paths.join(directory, &"runtime/src/relational/tests.rs"));
+    copy(&"runtime/src/multi.rs", &Paths.join(directory, &"runtime/src/multi.rs"));
+    copy(&"runtime/src/security.rs", &Paths.join(directory, &"runtime/src/security.rs"));
+    copy(&"runtime/src/secrets.rs", &Paths.join(directory, &"runtime/src/secrets.rs"));
+    copy(&"runtime/src/work.rs", &Paths.join(directory, &"runtime/src/work.rs"));
+    copy(&"runtime/src/scope.rs", &Paths.join(directory, &"runtime/src/scope.rs"));
+    copy(&"runtime/src/outbound.rs", &Paths.join(directory, &"runtime/src/outbound.rs"));
+    copy(&"runtime/src/outbound/tests.rs", &Paths.join(directory, &"runtime/src/outbound/tests.rs"));
+    copy(&"runtime/src/client_route.rs", &Paths.join(directory, &"runtime/src/client_route.rs"));
+    copy(&"runtime/src/http_server.rs", &Paths.join(directory, &"runtime/src/http_server.rs"));
+    copy(&"runtime/src/response_stream.rs", &Paths.join(directory, &"runtime/src/response_stream.rs"));
+    copy(&"runtime/src/storage.rs", &Paths.join(directory, &"runtime/src/storage.rs"));
+    copy(&"runtime/src/evolution.rs", &Paths.join(directory, &"runtime/src/evolution.rs"));
+    copy(&"runtime/src/restore.rs", &Paths.join(directory, &"runtime/src/restore.rs"));
+    copy(&"runtime/src/observability.rs", &Paths.join(directory, &"runtime/src/observability.rs"));
+    copy(&"runtime/src/protocol.rs", &Paths.join(directory, &"runtime/src/protocol.rs"));
+    copy(&"runtime/src/typed_value.rs", &Paths.join(directory, &"runtime/src/typed_value.rs"));
+    copy(&"runtime/src/protocol/typed.rs", &Paths.join(directory, &"runtime/src/protocol/typed.rs"));
+    copy(&"runtime/src/runtime_application.rs", &Paths.join(directory, &"runtime/src/runtime_application.rs"));
+    copy(&"runtime/src/bigint.rs", &Paths.join(directory, &"runtime/src/bigint.rs"));
+    copy(&"runtime/src/tests.rs", &Paths.join(directory, &"runtime/src/tests.rs"));
+    copy(&"runtime/Cargo.toml", &Paths.join(directory, &"runtime/Cargo.toml"));
+    return 0;
+}
+
+pub fn copy_proof(directory: &Bytes) -> Int {
+    copy(&"proofs/ScalarLowering.lean", &Paths.join(directory, &"ScalarLowering.lean"));
+    copy(&"proofs/lean-toolchain", &Paths.join(directory, &"lean-toolchain"));
+    copy(&"proofs/certify.py", &Paths.join(directory, &"certify.py"));
+    return 0;
+}
+
+pub fn host() -> Bytes { return Assets.read(&"src/core/host.rs"); }

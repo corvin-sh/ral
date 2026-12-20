@@ -1,0 +1,11 @@
+module LibraryUtf8;
+import "stdlib/buffers.ral";
+
+// Build succeeds; running must fail with "invalid UTF-8 in JSON string".
+// Emitting an invalid JSON string or silently replacing bytes is incorrect.
+pub fn main() -> Int {
+    let input: Bytes = bytes(1);
+    push_to(&mut input, 255);
+    let quoted: Bytes = Buffers.quote_json(&input, 16);
+    return length(quoted);
+}

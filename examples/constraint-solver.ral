@@ -1,0 +1,154 @@
+// Pairwise kernel of a finite-domain requirements solver.
+// Input is the already-compiled ConstraintAtom representation: ReqSpec parsing,
+// semantic-profile inference, claim enumeration, and defeasible resolution are
+// intentionally outside this program. Unknown is never Sat.
+type Label = Text[128];
+type ValueKey = Text[512];
+type PropertyTail = Text[128];
+type SubjectName = Text[128];
+type Number = Decimal[6, -9223372036854775807, 9223372036854775807];
+type DiagnosticCount = Int[0, 2];
+
+enum Profile {
+  TextIntent, DesignUi, ApiContract, DataLineage, CodeContract, BusinessRule,
+  TemporalWorkflow, SecurityPolicy, Accessibility, Regulatory, TestOracle
+}
+enum Operator {
+  Equals, NotEquals, In, NotIn, Contains, Range, GreaterThan,
+  GreaterThanOrEqual, LessThan, LessThanOrEqual, Implies, Forbids,
+  DerivesFrom, Matches, Eventually, Always
+}
+enum SolverStatus { Pending, Sat, Unsat, Unknown }
+enum ConflictKind { None, HardContradiction, DivergentRequirement }
+
+// generic_subject and has_numeric replace Option fields to keep the compiled
+// representation compact. Their payload is ignored when the flag is false.
+record Constraint {
+  label: Label;
+  profile: Profile;
+  generic_subject: Bool;
+  subject: SubjectName;
+  property_tail: PropertyTail;
+  requires: Bool;
+  operator: Operator;
+  value_key: ValueKey;
+  has_numeric: Bool;
+  numeric_value: Number;
+}
+
+record Report {
+  status: SolverStatus;
+  conflict: ConflictKind;
+  diagnostics: DiagnosticCount;
+}
+
+fn Supported(operator: Operator) -> Bool {
+  operator == Operator.Equals || operator == Operator.NotEquals ||
+  operator == Operator.GreaterThan || operator == Operator.GreaterThanOrEqual ||
+  operator == Operator.LessThan || operator == Operator.LessThanOrEqual
+}
+
+fn NumericOperator(operator: Operator) -> Bool {
+  operator == Operator.Equals || operator == Operator.GreaterThan ||
+  operator == Operator.GreaterThanOrEqual || operator == Operator.LessThan ||
+  operator == Operator.LessThanOrEqual
+}
+
+fn LowerOperator(operator: Operator) -> Bool {
+  operator == Operator.GreaterThan || operator == Operator.GreaterThanOrEqual
+}
+
+fn UpperOperator(operator: Operator) -> Bool {
+  operator == Operator.LessThan || operator == Operator.LessThanOrEqual
+}
+
+fn InclusiveBound(operator: Operator) -> Bool {
+  operator == Operator.GreaterThanOrEqual || operator == Operator.LessThanOrEqual
+}
+
+fn DomainsOverlap(left: Constraint, right: Constraint) -> Bool {
+  (left.profile == right.profile || (left.requires && right.requires)) &&
+  left.property_tail == right.property_tail &&
+  (left.generic_subject || right.generic_subject || left.subject == right.subject)
+}
+
+fn EqualityConflict(left: Constraint, right: Constraint) -> Bool {
+  DomainsOverlap(left, right) &&
+  (((left.operator == Operator.Equals && right.operator == Operator.Equals) &&
+    left.value_key != right.value_key) ||
+   ((left.operator == Operator.Equals && right.operator == Operator.NotEquals) ||
+    (left.operator == Operator.NotEquals && right.operator == Operator.Equals)) &&
+    left.value_key == right.value_key)
+}
+
+// Called only after NumericOperator admits both operators.
+fn NumericSatisfies(subject: Number, operator: Operator, bound: Number) -> Bool {
+  (operator == Operator.Equals && subject == bound) ||
+  (operator == Operator.GreaterThan && subject > bound) ||
+  (operator == Operator.GreaterThanOrEqual && subject >= bound) ||
+  (operator == Operator.LessThan && subject < bound) ||
+  (operator == Operator.LessThanOrEqual && subject <= bound)
+}
+
+fn EmptyLowerUpper(lower: Number, lower_inclusive: Bool,
+                   upper: Number, upper_inclusive: Bool) -> Bool {
+  lower > upper || (lower == upper && (!lower_inclusive || !upper_inclusive))
+}
+
+fn NumericConflict(left: Constraint, right: Constraint) -> Bool {
+  DomainsOverlap(left, right) && left.has_numeric && right.has_numeric &&
+  NumericOperator(left.operator) && NumericOperator(right.operator) &&
+  ((left.operator == Operator.Equals &&
+    !NumericSatisfies(left.numeric_value, right.operator, right.numeric_value)) ||
+   (left.operator != Operator.Equals && right.operator == Operator.Equals &&
+    !NumericSatisfies(right.numeric_value, left.operator, left.numeric_value)) ||
+   (left.operator != Operator.Equals && right.operator != Operator.Equals &&
+    LowerOperator(left.operator) && UpperOperator(right.operator) &&
+    EmptyLowerUpper(left.numeric_value, InclusiveBound(left.operator),
+                    right.numeric_value, InclusiveBound(right.operator))) ||
+   (left.operator != Operator.Equals && right.operator != Operator.Equals &&
+    UpperOperator(left.operator) && LowerOperator(right.operator) &&
+    EmptyLowerUpper(right.numeric_value, InclusiveBound(right.operator),
+                    left.numeric_value, InclusiveBound(left.operator))))
+}
+
+fn Classify(left: Constraint, right: Constraint) -> ConflictKind {
+  if EqualityConflict(left, right) {
+    if left.requires && right.requires &&
+       left.operator == Operator.Equals && right.operator == Operator.Equals {
+      ConflictKind.DivergentRequirement
+    } else { ConflictKind.HardContradiction }
+  } else {
+    if NumericConflict(left, right) {
+      ConflictKind.HardContradiction
+    } else { ConflictKind.None }
+  }
+}
+
+fn Solve(left: Constraint, right: Constraint) -> Report {
+  Report {
+    status: if Classify(left, right) != ConflictKind.None {
+      SolverStatus.Unsat
+    } else {
+      if Supported(left.operator) && Supported(right.operator) {
+        SolverStatus.Sat
+      } else { SolverStatus.Unknown }
+    },
+    conflict: Classify(left, right),
+    diagnostics: (if Supported(left.operator) { 0 } else { 1 }) +
+                 (if Supported(right.operator) { 0 } else { 1 })
+  }
+}
+
+table SolverRuns {
+  left: Constraint;
+  right: Constraint;
+  report: Report;
+  transition solve() {
+    set report = Solve(row.left, row.right);
+  }
+}
+
+route create_v1 { method: POST; table: SolverRuns; version: 1; format: json; body_limit: 16384; }
+route read_v1 { method: GET; table: SolverRuns; version: 1; format: json; }
+route solve_v1 { method: POST; table: SolverRuns; transition: solve; version: 1; format: json; body_limit: 1024; }

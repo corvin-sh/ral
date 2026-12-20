@@ -1,0 +1,284 @@
+module CoreBackendTypes;
+import "compiler/coreast.ral";
+import "stdlib/buffers.ral";
+import "stdlib/symbols.ral";
+
+// Kind: Int=1, Bool=2, Bytes=3, Process=4, Seq=5, Option=6,
+// Result=7, nominal=8. Rust spelling is the canonical structural key.
+pub record Ty { code: Bytes; kind: Int; owner: Int; declaration: Int; first: Bytes; second: Bytes; }
+record Frame { owner: Int; index: Int; stage: Int; }
+
+pub fn put(out: &mut Bytes, fragment: &Bytes) -> Int { return append_bytes_to(&mut out,fragment,0,length(fragment)); }
+pub fn text(unit: &CoreAst.Module, span: &CoreAst.Span) -> Bytes {
+    return slice(&unit.source,span.start,span.length,span.length);
+}
+pub fn eq_span(left: &CoreAst.Module, a: &CoreAst.Span, right: &CoreAst.Module, b: &CoreAst.Span) -> Bool {
+    if a.length != b.length { return false; }
+    return Buffers.range_equal(&left.source, a.start, a.length, &right.source, b.start, b.length);
+}
+pub fn eq_token(unit: &CoreAst.Module, span: &CoreAst.Span, word: &Bytes) -> Bool {
+    return Buffers.range_equal(&unit.source, span.start, span.length, word, 0, length(word));
+}
+pub fn name(unit: &CoreAst.Module, parts: &CoreAst.Name) -> Bytes {
+    let capacity: Int = length(&parts.parts) + 1;
+    for i in 0..length(&parts.parts) { capacity = capacity + at(&parts.parts,i).length; }
+    let out: Bytes = bytes(capacity);
+    for i in 0..length(&parts.parts) {
+        if i > 0 { push_to(&mut out, 46); } else {}
+        let part: Bytes = text(unit, &at(&parts.parts, i));
+        put(&mut out, &part);
+    }
+    return out;
+}
+pub fn last(parts: &CoreAst.Name) -> CoreAst.Span {
+    let part: Int = length(&parts.parts) - 1;
+    return CoreAst.Span { start: at(&parts.parts, part).start, length: at(&parts.parts, part).length, line: at(&parts.parts, part).line };
+}
+pub fn imported(unit: &CoreAst.Module, owner: &CoreAst.Module) -> Bool {
+    for i in 0..length(&unit.imports) {
+        let start: Int = 0;
+        for j in 0..length(&at(&unit.imports, i)) {
+            if get(&at(&unit.imports, i), j) == 47 { start = j + 1; } else {}
+        }
+        let size: Int = length(&at(&unit.imports, i)) - start;
+        if size == owner.name.length + 4 {
+            let extension: Bool = true;
+            for j in 0..4 {
+                let a: Int = get(&at(&unit.imports,i),start + owner.name.length + j);
+                let b: Int = get(&".ral",j);
+                if a >= 65 && a <= 90 { a = a + 32; } else {}
+                if a != b { extension = false; } else {}
+            }
+            if extension {
+                let matched: Bool = true;
+                for j in 0..owner.name.length {
+                    let a: Int = get(&at(&unit.imports, i), start + j);
+                    let b: Int = get(&owner.source, owner.name.start + j);
+                    if a >= 65 && a <= 90 { a = a + 32; } else {}
+                    if b >= 65 && b <= 90 { b = b + 32; } else {}
+                    if a != b { matched = false; } else {}
+                }
+                if matched { return true; } else {}
+            } else {}
+        } else {}
+    }
+    return false;
+}
+pub fn module_for(units: &Seq[CoreAst.Module], unit: Int, parts: &CoreAst.Name) -> Int {
+    if length(&parts.parts) == 1 { return unit; } else {}
+    for i in 0..length(units) {
+        if eq_span(&at(units, unit), &at(&parts.parts, 0), &at(units, i), &at(units, i).name) { return i; } else {}
+    }
+    return -1;
+}
+fn lookup(index: &CoreAst.NameIndex, source: &Bytes, span: &CoreAst.Span) -> Int {
+    if span.start < 0 || span.length < 0 || span.start > length(source) ||
+        span.length > length(source) - span.start { return -1; }
+    match Symbols.find(&index.symbols,source,span.start,span.length) {
+        Option.None => { return -1; },
+        Option.Some(id) => { return at(&index.declarations,id); }
+    }
+}
+
+pub fn record_for(units: &Seq[CoreAst.Module], owner: Int, source: Int, span: &CoreAst.Span) -> Int {
+    if owner < 0 { return -1; } else {}
+    return lookup(&at(units,owner).record_names,&at(units,source).source,span);
+}
+pub fn variant_for(units: &Seq[CoreAst.Module], owner: Int, source: Int, span: &CoreAst.Span) -> Int {
+    if owner < 0 { return -1; } else {}
+    return lookup(&at(units,owner).variant_names,&at(units,source).source,span);
+}
+pub fn function_for(units: &Seq[CoreAst.Module], owner: Int, source: Int, span: &CoreAst.Span) -> Int {
+    if owner < 0 { return -1; } else {}
+    return lookup(&at(units,owner).function_names,&at(units,source).source,span);
+}
+pub fn primitive(kind: Int) -> Ty {
+    let code: Bytes = "i64";
+    if kind == 2 { code = "bool"; } else {}
+    if kind == 3 { code = "host::Buffer<u8>"; } else {}
+    if kind == 4 { code = "host::Process"; } else {}
+    return Ty { code: code, kind: kind, owner: -1, declaration: -1, first: "", second: "" };
+}
+pub fn same(a: &Ty, b: &Ty) -> Bool { return equal(&a.code, &b.code); }
+pub fn scalar(ty: &Ty) -> Bool { return ty.kind == 1 || ty.kind == 2; }
+pub fn container(kind: Int, first: &Ty, second: &Ty) -> Ty {
+    let code: Bytes = bytes(length(&first.code) + length(&second.code) + 24);
+    if kind == 5 { put(&mut code, &"host::Buffer<"); } else {}
+    if kind == 6 { put(&mut code, &"Option<"); } else {}
+    if kind == 7 { put(&mut code, &"Result<"); } else {}
+    put(&mut code, &first.code);
+    if kind == 7 { put(&mut code, &","); put(&mut code, &second.code); } else {}
+    put(&mut code, &">");
+    let a: Bytes = slice(&first.code, 0, length(&first.code), length(&first.code));
+    let b: Bytes = slice(&second.code, 0, length(&second.code), length(&second.code));
+    return Ty { code: code, kind: kind, owner: -1, declaration: -1, first: a, second: b };
+}
+// Slices into a canonical type spelling; balanced brackets disambiguate nested
+// Result arguments without relying on the original module's type IDs.
+pub fn part(code: &Bytes, which: Int) -> Bytes {
+    let start: Int = 0;
+    for i in 0..length(code) {
+        if get(code, i) == 60 { start = i + 1; break; } else {}
+    }
+    let depth: Int = 0;
+    let middle: Int = -1;
+    let end: Int = -1;
+    for offset in 0..length(code) - start {
+        let i: Int = start + offset;
+        let ch: Int = get(code, i);
+        if ch == 60 { depth = depth + 1; } else {}
+        if ch == 62 {
+            if depth == 0 { end = i; break; } else { depth = depth - 1; }
+        } else {}
+        if ch == 44 && depth == 0 { middle = i; } else {}
+    }
+    if which == 0 {
+        let stop: Int = end;
+        if middle >= 0 { stop = middle; } else {}
+        return slice(code, start, stop - start, stop - start);
+    } else {}
+    return slice(code, middle + 1, end - middle - 1, end - middle - 1);
+}
+pub fn from_code(code: &Bytes) -> Ty {
+    let tag: Int = 8;
+    if equal(code, &"i64") { tag = 1; } else {}
+    if equal(code, &"bool") { tag = 2; } else {}
+    if equal(code, &"host::Buffer<u8>") { tag = 3; } else {}
+    if equal(code, &"host::Process") { tag = 4; } else {}
+    if tag == 8 && length(code) >= 14 && Buffers.range_equal(code, 0, 13, &"host::Buffer<", 0, 13) { tag = 5; } else {}
+    if tag == 8 && length(code) >= 8 && Buffers.range_equal(code, 0, 7, &"Option<", 0, 7) { tag = 6; } else {}
+    if tag == 8 && length(code) >= 8 && Buffers.range_equal(code, 0, 7, &"Result<", 0, 7) { tag = 7; } else {}
+    let a: Bytes = "";
+    let b: Bytes = "";
+    if tag == 5 || tag == 6 || tag == 7 { a = part(code, 0); } else {}
+    if tag == 7 { b = part(code, 1); } else {}
+    let owned: Bytes = slice(code, 0, length(code), length(code));
+    return Ty { code: owned, kind: tag, owner: -1, declaration: -1, first: a, second: b };
+}
+pub fn from_code_units(units: &Seq[CoreAst.Module], code: &Bytes) -> Ty {
+    let ty: Ty = from_code(code);
+    if ty.kind != 8 { return ty; } else {}
+    for owner in 0..length(units) {
+        let prefix: Bytes = bytes(at(units,owner).name.length + 24);
+        put(&mut prefix,&"crate::m_");
+        let module_name: Bytes = text(&at(units,owner),&at(units,owner).name);
+        put(&mut prefix,&module_name); put(&mut prefix,&"::t_");
+        for j in 0..length(&at(units,owner).records) {
+            let named: Bytes = bytes(length(&prefix) + at(&at(units,owner).records,j).name.length + 1);
+            put(&mut named,&prefix);
+            let short: Bytes = text(&at(units,owner),&at(&at(units,owner).records,j).name);
+            put(&mut named,&short);
+            if equal(&named,code) {
+                return Ty {code:ty.code,kind:8,owner:owner,declaration:j,first:"",second:""};
+            } else {}
+        }
+        for j in 0..length(&at(units,owner).variants) {
+            let named: Bytes = bytes(length(&prefix) + at(&at(units,owner).variants,j).name.length + 1);
+            put(&mut named,&prefix);
+            let short: Bytes = text(&at(units,owner),&at(&at(units,owner).variants,j).name);
+            put(&mut named,&short);
+            if equal(&named,code) {
+                return Ty {code:ty.code,kind:8,owner:owner,declaration:j,first:"",second:""};
+            } else {}
+        }
+    }
+    return ty;
+}
+
+pub fn nominal_record(units: &Seq[CoreAst.Module], ty: &Ty) -> Bool {
+    if ty.kind != 8 || ty.owner < 0 || ty.declaration < 0 ||
+        ty.declaration >= length(&at(units,ty.owner).records) { return false; } else {}
+    let code: Bytes = bytes(at(units,ty.owner).name.length +
+        at(&at(units,ty.owner).records,ty.declaration).name.length + 24);
+    put(&mut code,&"crate::m_");
+    let owner: Bytes = text(&at(units,ty.owner),&at(units,ty.owner).name);
+    put(&mut code,&owner); put(&mut code,&"::t_");
+    let short: Bytes = text(&at(units,ty.owner),&at(&at(units,ty.owner).records,ty.declaration).name);
+    put(&mut code,&short);
+    return equal(&code,&ty.code);
+}
+pub fn nominal_variant(units: &Seq[CoreAst.Module], ty: &Ty) -> Bool {
+    if ty.kind != 8 || ty.owner < 0 || ty.declaration < 0 ||
+        ty.declaration >= length(&at(units,ty.owner).variants) { return false; } else {}
+    let code: Bytes = bytes(at(units,ty.owner).name.length +
+        at(&at(units,ty.owner).variants,ty.declaration).name.length + 24);
+    put(&mut code,&"crate::m_");
+    let owner: Bytes = text(&at(units,ty.owner),&at(units,ty.owner).name);
+    put(&mut code,&owner); put(&mut code,&"::t_");
+    let short: Bytes = text(&at(units,ty.owner),&at(&at(units,ty.owner).variants,ty.declaration).name);
+    put(&mut code,&short);
+    return equal(&code,&ty.code);
+}
+
+pub fn from_type(units: &Seq[CoreAst.Module], owner: Int, index: Int) -> Result[Ty,Bytes] {
+    let work: Seq[Frame] = seq[Frame](512);
+    let built: Seq[Ty] = seq[Ty](512);
+    append_to[Frame](&mut work, Frame { owner: owner, index: index, stage: 0 });
+    loop length(&at(units,owner).types) * 3 + 128 {
+        if length(&work) == 0 {
+            if length(&built) != 1 { return err[Ty,Bytes]("malformed type arena"); } else {}
+            return ok[Ty,Bytes](pop[Ty](&mut built));
+        } else {}
+        let frame: Frame = pop[Frame](&mut work);
+        if frame.stage == 1 {
+            let a: Ty = pop[Ty](&mut built);
+            let empty: Ty = primitive(1);
+            let kind: Int = 5;
+            match at(&at(units, frame.owner).types, frame.index).kind {
+                CoreAst.TypeKind.Sequence(_) => { kind = 5; },
+                CoreAst.TypeKind.Optional(_) => { kind = 6; },
+                CoreAst.TypeKind.Outcome(_) => { kind = 7; },
+                CoreAst.TypeKind.Integer => {}, CoreAst.TypeKind.Boolean => {}, CoreAst.TypeKind.ByteString => {},
+                CoreAst.TypeKind.ProcessValue => {}, CoreAst.TypeKind.Named(_) => {}
+            }
+            if kind == 7 {
+                let b: Ty = pop[Ty](&mut built);
+                append_to[Ty](&mut built, container(kind, &a, &b));
+            } else { append_to[Ty](&mut built, container(kind, &a, &empty)); }
+        } else {
+            match at(&at(units, frame.owner).types, frame.index).kind {
+                CoreAst.TypeKind.Integer => { append_to[Ty](&mut built, primitive(1)); },
+                CoreAst.TypeKind.Boolean => { append_to[Ty](&mut built, primitive(2)); },
+                CoreAst.TypeKind.ByteString => { append_to[Ty](&mut built, primitive(3)); },
+                CoreAst.TypeKind.ProcessValue => { append_to[Ty](&mut built, primitive(4)); },
+                CoreAst.TypeKind.Sequence(child) => {
+                    append_to[Frame](&mut work, Frame { owner: frame.owner, index: frame.index, stage: 1 });
+                    append_to[Frame](&mut work, Frame { owner: frame.owner, index: child.index, stage: 0 });
+                },
+                CoreAst.TypeKind.Optional(child) => {
+                    append_to[Frame](&mut work, Frame { owner: frame.owner, index: frame.index, stage: 1 });
+                    append_to[Frame](&mut work, Frame { owner: frame.owner, index: child.index, stage: 0 });
+                },
+                CoreAst.TypeKind.Outcome(pair) => {
+                    append_to[Frame](&mut work, Frame { owner: frame.owner, index: frame.index, stage: 1 });
+                    append_to[Frame](&mut work, Frame { owner: frame.owner, index: pair.first.index, stage: 0 });
+                    append_to[Frame](&mut work, Frame { owner: frame.owner, index: pair.second.index, stage: 0 });
+                },
+                CoreAst.TypeKind.Named(parts) => {
+                    let target: Int = module_for(units, frame.owner, parts);
+                    if target < 0 { return err[Ty,Bytes]("unknown module in type"); } else {}
+                    let short: CoreAst.Span = last(parts);
+                    let record: Int = record_for(units, target, frame.owner, &short);
+                    let variant: Int = variant_for(units, target, frame.owner, &short);
+                    if record < 0 && variant < 0 { return err[Ty,Bytes]("unknown type"); } else {}
+                    if target != frame.owner {
+                        if !imported(&at(units, frame.owner), &at(units, target)) { return err[Ty,Bytes]("private or unimported type"); } else {}
+                        if record >= 0 && !at(&at(units, target).records, record).public { return err[Ty,Bytes]("private or unimported type"); } else {}
+                        if variant >= 0 && !at(&at(units, target).variants, variant).public { return err[Ty,Bytes]("private or unimported type"); } else {}
+                    } else {}
+                    let code: Bytes = bytes(at(units,target).name.length + short.length + 24);
+                    put(&mut code, &"crate::m_");
+                    let module_name: Bytes = text(&at(units, target), &at(units, target).name);
+                    put(&mut code, &module_name);
+                    put(&mut code, &"::t_");
+                    let type_name: Bytes = text(&at(units, frame.owner), &short);
+                    put(&mut code, &type_name);
+                    let declaration: Int = variant;
+                    if record >= 0 { declaration = record; } else {}
+                    append_to[Ty](&mut built, Ty { code: code, kind: 8, owner: target, declaration: declaration, first: "", second: "" });
+                }
+            }
+        }
+    }
+    return err[Ty,Bytes]("type nesting exceeds core limit");
+}

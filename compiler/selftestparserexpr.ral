@@ -1,0 +1,161 @@
+module SelftestParserExpr;
+import "compiler/ast.ral";
+import "compiler/selftestsupport.ral";
+import "compiler/selftestparserhelpers.ral";
+
+fn precedence() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.body("!false || 1 + 2 * 3 < 8 == true && 9 - 4 - 2 >= 0");
+    let root: Int = at(p.functions,0).body.index;
+    let not: Int = SelftestParserHelpers.binary_left(&p,root,11);
+    let and: Int = SelftestParserHelpers.binary_right(&p,root,11);
+    let checks: Int = SelftestSupport.expect(SelftestParserHelpers.kind(&p,not) == 6,"not must bind more tightly than or") + 2;
+    let eq: Int = SelftestParserHelpers.binary_left(&p,and,10);
+    let ge: Int = SelftestParserHelpers.binary_right(&p,and,10);
+    let lt: Int = SelftestParserHelpers.binary_left(&p,eq,8);
+    let add: Int = SelftestParserHelpers.binary_left(&p,lt,4);
+    let mul: Int = SelftestParserHelpers.binary_right(&p,add,1);
+    SelftestParserHelpers.binary_left(&p,mul,3);
+    let sub: Int = SelftestParserHelpers.binary_left(&p,ge,7);
+    let left_sub: Int = SelftestParserHelpers.binary_left(&p,sub,2);
+    SelftestParserHelpers.binary_left(&p,left_sub,2);
+    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,SelftestParserHelpers.binary_right(&p,eq,8)) == 2,"equality right operand is Boolean") + 10;
+    let q: Ast.Program = SelftestParserHelpers.body("-(1 + 2) * 3");
+    let negative: Int = SelftestParserHelpers.binary_left(&q,at(q.functions,0).body.index,3);
+    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&q,negative) == 5,"parenthesized negation must bind before multiply") + 1;
+    return SelftestSupport.record("parser::tests::precedence_and_left_associativity",checks);
+}
+fn profile() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("// declarations independent of nominal checking\ntype Quantity = Int[0, 1000000]; enum Status { Open, Closed } fn remaining(x: Quantity, y: Quantity) -> Quantity { if x >= y { x - y } else { 0 } } fn choose(s: Status, b: Bool) -> Quantity { match s { Status.Open => if b { remaining(3, remaining(2, 1)) } else { 0 }, Status.Closed => match s { Status.Open => 1, Status.Closed => 0 }, } } table Inventory { stock: Quantity; reserved: Quantity; total: Quantity; status: Status; invariant conservation: row.stock + row.reserved == row.total; transition reserve(q: Quantity) { require positive: q > 0; require open: row.status == Status.Open; require enough: row.stock >= q; set stock = row.stock - q; set reserved = row.reserved + q; } }");
+    let checks: Int = SelftestSupport.expect(length(p.types) == 2 && length(p.functions) == 2 && length(p.tables) == 1,"declaration kinds were lost");
+    checks = checks + SelftestSupport.expect(length(at(p.tables,0).fields) == 4 && length(at(p.tables,0).transitions) == 1,"Inventory fields or transition lost");
+    let transition: Int = 0;
+    checks = checks + SelftestSupport.expect(length(at(at(p.tables,0).transitions,transition).requires) == 3 && length(at(at(p.tables,0).transitions,transition).assignments) == 2,"reserve requirements or writes lost");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,0).transitions,0).requires,0).name,"positive");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,0).transitions,0).requires,1).name,"open");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,0).transitions,0).requires,2).name,"enough");
+    let left: Int = SelftestParserHelpers.binary_left(&p,at(at(at(p.tables,0).transitions,0).assignments,0).value.index,2);
+    checks = checks + 1 + SelftestParserHelpers.variable(&p,left,"row.stock");
+    let root: Int = at(p.functions,1).body.index;
+    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,root) == 25,"choose body is not a match");
+    match at(p.exprs,root).kind {
+        Ast.ExprKind.Match(value) => {
+            checks = checks + SelftestSupport.expect(length(value.arms) == 2,"outer match lost arms");
+            checks = checks + SelftestParserHelpers.text(&p,&at(value.arms,0).ty,"Status");
+            checks = checks + SelftestParserHelpers.text(&p,&at(value.arms,0).case_name,"Open");
+            checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,at(value.arms,0).value.index) == 24,"first match arm is not conditional");
+            match at(p.exprs,at(value.arms,0).value.index).kind {
+                Ast.ExprKind.If(branch) => {
+                    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,branch.yes.index) == 23,"conditional branch is not a call");
+                    match at(p.exprs,branch.yes.index).kind {
+                        Ast.ExprKind.Call(call) => {
+                            checks = checks + SelftestParserHelpers.text(&p,&call.name,"remaining");
+                            checks = checks + SelftestSupport.expect(length(call.args) == 2 && SelftestParserHelpers.kind(&p,at(call.args,1).index) == 23,"nested call argument lost");
+                        },
+                        Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+                        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+                        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+                        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+                        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+                        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+                        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+                        Ast.ExprKind.Binary(_) => {}, Ast.ExprKind.If(_) => {}, Ast.ExprKind.Match(_) => {}
+                    }
+                },
+                Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+                Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+                Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+                Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+                Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+                Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+                Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+                Ast.ExprKind.Binary(_) => {}, Ast.ExprKind.Call(_) => {}, Ast.ExprKind.Match(_) => {}
+            }
+            checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,at(value.arms,1).value.index) == 25,"second arm lost nested match");
+        },
+        Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+        Ast.ExprKind.Binary(_) => {}, Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}
+    }
+    return SelftestSupport.record("parser::tests::complete_profile_and_nested_expressions",checks);
+}
+fn sums() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("type Maybe = Option[Units]; type Checked = Result[Bool, Failure]; type Units = Int[0, 5]; enum Failure { Missing, Denied } fn choose(value: Maybe, flag: Bool) -> Checked { match value { Maybe.None => Checked.Err(Failure.Missing), Maybe.Some(flag) => if flag > 0 { Checked.Ok(true) } else { match value { Maybe.None => Checked.Ok(false), Maybe.Some(other) => Checked.Err(Failure.Denied), } }, } }");
+    let checks: Int = SelftestSupport.expect(length(p.types) == 4 && SelftestParserHelpers.shape(&p,0) == 8 && SelftestParserHelpers.shape(&p,1) == 9,"Option and Result declarations missing");
+    match at(p.types,0).shape {
+        Ast.TypeShape.Option(inner) => { checks = checks + SelftestParserHelpers.text(&p,&inner,"Units"); },
+        Ast.TypeShape.Range(_) => {}, Ast.TypeShape.Decimal(_) => {}, Ast.TypeShape.BigInt(_) => {},
+        Ast.TypeShape.Text(_) => {}, Ast.TypeShape.Bytes(_) => {}, Ast.TypeShape.Secret(_) => {},
+        Ast.TypeShape.Enum(_) => {}, Ast.TypeShape.Result(_) => {}, Ast.TypeShape.Record(_) => {},
+        Ast.TypeShape.Collection(_) => {}, Ast.TypeShape.Variant(_) => {}
+    }
+    match at(p.types,1).shape {
+        Ast.TypeShape.Result(value) => {
+            checks = checks + SelftestParserHelpers.text(&p,&value.ok_type,"Bool");
+            checks = checks + SelftestParserHelpers.text(&p,&value.err_type,"Failure");
+        },
+        Ast.TypeShape.Range(_) => {}, Ast.TypeShape.Decimal(_) => {}, Ast.TypeShape.BigInt(_) => {},
+        Ast.TypeShape.Text(_) => {}, Ast.TypeShape.Bytes(_) => {}, Ast.TypeShape.Secret(_) => {},
+        Ast.TypeShape.Enum(_) => {}, Ast.TypeShape.Option(_) => {}, Ast.TypeShape.Record(_) => {},
+        Ast.TypeShape.Collection(_) => {}, Ast.TypeShape.Variant(_) => {}
+    }
+    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,at(p.functions,0).body.index) == 25,"sum body is not a match");
+    match at(p.exprs,at(p.functions,0).body.index).kind {
+        Ast.ExprKind.Match(value) => {
+            checks = checks + SelftestSupport.expect(length(value.arms) == 2,"sum match lost arms");
+            match at(value.arms,0).binding {
+                Option.None => { checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,at(value.arms,0).value.index) == 4,"None arm must construct Err"); },
+                Option.Some(_) => { return fail[Int]("None arm unexpectedly binds a value"); }
+            }
+            match at(value.arms,1).binding {
+                Option.Some(bound) => { checks = checks + SelftestParserHelpers.text(&p,&bound,"flag"); },
+                Option.None => { return fail[Int]("Some arm lost binder"); }
+            }
+            checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,at(value.arms,1).value.index) == 24,"Some arm is not conditional");
+            match at(p.exprs,at(value.arms,1).value.index).kind {
+                Ast.ExprKind.If(branch) => {
+                    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&p,branch.no.index) == 25,"Some else branch is not nested match");
+                    match at(p.exprs,branch.no.index).kind {
+                        Ast.ExprKind.Match(nested) => {
+                            checks = checks + SelftestSupport.expect(length(nested.arms) == 2,"nested match lost arms");
+                            match at(nested.arms,1).binding {
+                                Option.Some(bound) => { checks = checks + SelftestParserHelpers.text(&p,&bound,"other"); },
+                                Option.None => { return fail[Int]("nested Some binder missing"); }
+                            }
+                        },
+                        Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+                        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+                        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+                        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+                        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+                        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+                        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+                        Ast.ExprKind.Binary(_) => {}, Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}
+                    }
+                },
+                Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+                Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+                Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+                Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+                Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+                Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+                Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+                Ast.ExprKind.Binary(_) => {}, Ast.ExprKind.Call(_) => {}, Ast.ExprKind.Match(_) => {}
+            }
+        },
+        Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+        Ast.ExprKind.Binary(_) => {}, Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}
+    }
+    return SelftestSupport.record("parser::tests::sum_declarations_constructors_and_scoped_match_patterns_parse",checks);
+}
+pub fn run() -> Int { return precedence() + profile() + sums(); }

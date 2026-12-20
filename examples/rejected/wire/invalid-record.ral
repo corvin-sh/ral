@@ -1,0 +1,9 @@
+type Count = Int[0, 10];
+record Capacity {
+    used: Count;
+    limit: Count;
+    invariant fits: value.used <= value.limit;
+}
+fn impossible() -> Capacity {
+    Capacity { used: 9, limit: 0 }
+}

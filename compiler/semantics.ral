@@ -1,0 +1,1196 @@
+module Semantics;
+import "compiler/ast.ral";
+import "stdlib/buffers.ral";
+
+// Abstract operational semantics. This model does not assert native/SQLite
+// refinement; input decoding, authentication, and Rust are separate premises.
+pub variant Failure {
+    Missing, AlreadyExists, Forbidden, KeyConflict, Guard(Bytes),
+    Arithmetic, InvalidValue, InvalidSource
+}
+pub record EnumValue { ty: Bytes; case_name: Bytes; payload: Option[Int]; }
+pub variant Value { Scalar(Int), Boolean(Bool), Variant(EnumValue) }
+pub record Slot { name: Bytes; value: Value; }
+pub record Identity { table: Bytes; id: Int; transition: Bytes; arguments: Seq[Int]; }
+pub record Entry { key: Bytes; identity: Identity; response: Seq[Int]; }
+pub record Row { table: Bytes; id: Int; values: Seq[Int]; }
+pub record Durable { rows: Seq[Row]; ledger: Seq[Entry]; row_capacity: Int; ledger_capacity: Int; }
+pub variant Delivery { Normal, AbortBeforeCommit, LoseResponseAfterCommit, UnknownCommit(Bool) }
+pub variant Outcome { Created(Seq[Int]), Applied(Seq[Int]), Fresh(Seq[Int]), Replay(Seq[Int]), Rejected(Failure), CommitUnknown }
+pub record Observation { committed: Bool; response: Option[Outcome]; }
+
+fn invalid() -> Bytes { return "source outside abstract scalar model"; }
+fn any_extension(program: &Ast.Program) -> Bool {
+    return length(program.queries) > 0 || length(program.coordinators) > 0 || length(program.streams) > 0 || length(program.collections) > 0 || length(program.transactions) > 0 || length(program.routes) > 0 || length(program.clients) > 0 || length(program.queues) > 0 || length(program.jobs) > 0 || length(program.stores) > 0 || length(program.evolutions) > 0 || length(program.retentions) > 0 || length(program.crypto) > 0;
+}
+fn nullary_member(program: &Ast.Program, receiver: Int, field: &Ast.Span) -> Bool {
+    if receiver < 0 || receiver >= length(program.exprs) { return false; } else {}
+    match at(program.exprs,receiver).kind {
+        Ast.ExprKind.Variable(v) => {
+            let ty: Bytes = Ast.text(program,&v.name,v.name.length);
+            let case_name: Bytes = Ast.text(program,field,field.length);
+            let index: Int = type_index(program,&ty);
+            if index < 0 { return false; } else {}
+            match at(program.types,index).shape {
+                Ast.TypeShape.Enum(cases) => { return case_index(program,&ty,&case_name) >= 0; },
+                Ast.TypeShape.Option(inner) => { return equal(&case_name,"None"); },
+                Ast.TypeShape.Range(x) => {}, Ast.TypeShape.Decimal(x) => {},
+                Ast.TypeShape.BigInt(x) => {}, Ast.TypeShape.Text(x) => {}, Ast.TypeShape.Bytes(x) => {},
+                Ast.TypeShape.Secret(x) => {}, Ast.TypeShape.Result(x) => {}, Ast.TypeShape.Record(x) => {},
+                Ast.TypeShape.Collection(x) => {}, Ast.TypeShape.Variant(x) => {}
+            }
+        },
+        Ast.ExprKind.Integer(x) => {}, Ast.ExprKind.Boolean(x) => {}, Ast.ExprKind.Construct(x) => {},
+        Ast.ExprKind.Negative(x) => {}, Ast.ExprKind.Not(x) => {}, Ast.ExprKind.Record(x) => {},
+        Ast.ExprKind.Member(x) => {}, Ast.ExprKind.Convert(x) => {}, Ast.ExprKind.Narrow(x) => {},
+        Ast.ExprKind.Decimal(x) => {}, Ast.ExprKind.BigInt(x) => {}, Ast.ExprKind.Rescale(x) => {},
+        Ast.ExprKind.Round(x) => {}, Ast.ExprKind.Multiply(x) => {}, Ast.ExprKind.Divide(x) => {},
+        Ast.ExprKind.Text(x) => {}, Ast.ExprKind.BytesLiteral(x) => {}, Ast.ExprKind.Collection(x) => {},
+        Ast.ExprKind.CollectionOp(x) => {}, Ast.ExprKind.Length(x) => {}, Ast.ExprKind.Binary(x) => {},
+        Ast.ExprKind.Call(x) => {}, Ast.ExprKind.If(x) => {}, Ast.ExprKind.Match(x) => {}
+    }
+    return false;
+}
+
+fn supported(program: &Ast.Program, id: Int) -> Bool {
+    if id < 0 || id >= length(program.exprs) { return false; } else {}
+    let work: Seq[Int] = seq[Int](length(program.exprs) * 4 + 1);
+    let visited: Seq[Bool] = seq[Bool](length(program.exprs));
+    for i in 0..length(program.exprs) { append_to[Bool](&mut visited,false); }
+    append_to[Int](&mut work,id);
+    let cursor: Int = 0;
+    for budget in 0..length(program.exprs) * 4 + 1 {
+        if cursor >= length(work) { break; } else {}
+        let next: Int = at(work,cursor);
+        cursor = cursor + 1;
+        if next < 0 || next >= length(program.exprs) { return false; } else {}
+        if !at(visited,next) {
+            set_at[Bool](&mut visited,next,true);
+            match at(program.exprs,next).kind {
+                Ast.ExprKind.Integer(n) => {}, Ast.ExprKind.Boolean(b) => {}, Ast.ExprKind.Variable(x) => {},
+                Ast.ExprKind.Construct(x) => { match x.payload { Option.Some(child) => { append_to[Int](&mut work,child.index); }, Option.None => {} } },
+                Ast.ExprKind.Negative(child) => { append_to[Int](&mut work,child.index); },
+                Ast.ExprKind.Not(child) => { append_to[Int](&mut work,child.index); },
+                Ast.ExprKind.Binary(x) => { append_to[Int](&mut work,x.left.index); append_to[Int](&mut work,x.right.index); },
+                Ast.ExprKind.If(x) => { append_to[Int](&mut work,x.condition.index); append_to[Int](&mut work,x.yes.index); append_to[Int](&mut work,x.no.index); },
+                Ast.ExprKind.Call(x) => { for j in 0..length(x.args) { append_to[Int](&mut work,at(x.args,j).index); } },
+                Ast.ExprKind.Match(x) => { append_to[Int](&mut work,x.value.index); for j in 0..length(x.arms) { append_to[Int](&mut work,at(x.arms,j).value.index); } },
+                Ast.ExprKind.Member(x) => {
+                    if !nullary_member(program,x.value.index,&x.field) { return false; } else {}
+                },
+                Ast.ExprKind.Record(x) => { return false; }, Ast.ExprKind.Convert(x) => { return false; },
+                Ast.ExprKind.Narrow(x) => { return false; }, Ast.ExprKind.Decimal(x) => { return false; },
+                Ast.ExprKind.BigInt(x) => { return false; }, Ast.ExprKind.Rescale(x) => { return false; },
+                Ast.ExprKind.Round(x) => { return false; }, Ast.ExprKind.Multiply(x) => { return false; },
+                Ast.ExprKind.Divide(x) => { return false; }, Ast.ExprKind.Text(x) => { return false; },
+                Ast.ExprKind.BytesLiteral(x) => { return false; }, Ast.ExprKind.Collection(x) => { return false; },
+                Ast.ExprKind.CollectionOp(x) => { return false; }, Ast.ExprKind.Length(x) => { return false; }
+            }
+        } else {}
+    }
+    return cursor == length(work);
+}
+
+pub fn check_profile(program: &Ast.Program) -> Result[Int,Bytes] {
+    if any_extension(program) { return err[Int,Bytes](invalid()); } else {}
+    for i in 0..length(program.types) {
+        match at(program.types,i).shape {
+            Ast.TypeShape.Range(x) => {}, Ast.TypeShape.Enum(x) => {},
+            Ast.TypeShape.Option(x) => {}, Ast.TypeShape.Result(x) => {},
+            Ast.TypeShape.Decimal(x) => { return err[Int,Bytes](invalid()); },
+            Ast.TypeShape.BigInt(x) => { return err[Int,Bytes](invalid()); },
+            Ast.TypeShape.Text(x) => { return err[Int,Bytes](invalid()); },
+            Ast.TypeShape.Bytes(x) => { return err[Int,Bytes](invalid()); },
+            Ast.TypeShape.Secret(x) => { return err[Int,Bytes](invalid()); },
+            Ast.TypeShape.Record(x) => { return err[Int,Bytes](invalid()); },
+            Ast.TypeShape.Collection(x) => { return err[Int,Bytes](invalid()); },
+            Ast.TypeShape.Variant(x) => { return err[Int,Bytes](invalid()); }
+        }
+    }
+    for i in 0..length(program.functions) {
+        if !supported(program,at(program.functions,i).body.index) { return err[Int,Bytes](invalid()); } else {}
+        for j in 0..length(at(program.functions,i).requires) {
+            if !supported(program,at(at(program.functions,i).requires,j).expr.index) { return err[Int,Bytes](invalid()); } else {}
+        }
+        for j in 0..length(at(program.functions,i).ensures) {
+            if !supported(program,at(at(program.functions,i).ensures,j).expr.index) { return err[Int,Bytes](invalid()); } else {}
+        }
+    }
+    for i in 0..length(program.tables) {
+        match at(program.tables,i).tenant { Option.Some(v) => { return err[Int,Bytes](invalid()); }, Option.None => {} }
+        match at(program.tables,i).version { Option.Some(v) => { return err[Int,Bytes](invalid()); }, Option.None => {} }
+        if length(at(program.tables,i).policies) != 0 || length(at(program.tables,i).uniques) != 0 || length(at(program.tables,i).indexes) != 0 || length(at(program.tables,i).foreign_keys) != 0 || at(program.tables,i).audit || at(program.tables,i).observe { return err[Int,Bytes](invalid()); } else {}
+        for j in 0..length(at(program.tables,i).invariants) {
+            if !supported(program,at(at(program.tables,i).invariants,j).expr.index) { return err[Int,Bytes](invalid()); } else {}
+        }
+        for j in 0..length(at(program.tables,i).transitions) {
+            match at(at(program.tables,i).transitions,j).fence { Option.Some(v) => { return err[Int,Bytes](invalid()); }, Option.None => {} }
+            for k in 0..length(at(at(program.tables,i).transitions,j).requires) {
+                if !supported(program,at(at(at(program.tables,i).transitions,j).requires,k).expr.index) { return err[Int,Bytes](invalid()); } else {}
+            }
+            for k in 0..length(at(at(program.tables,i).transitions,j).assignments) {
+                if !supported(program,at(at(at(program.tables,i).transitions,j).assignments,k).value.index) { return err[Int,Bytes](invalid()); } else {}
+            }
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+
+fn copy_bytes(value: &Bytes) -> Bytes {
+    let out: Bytes = bytes(length(value));
+    Buffers.append(&mut out,value);
+    return out;
+}
+fn copy_ints(value: &Seq[Int]) -> Seq[Int] {
+    let out: Seq[Int] = seq[Int](length(value));
+    for i in 0..length(value) { append_to[Int](&mut out,at(value,i)); }
+    return out;
+}
+fn copy_value(value: &Value) -> Value {
+    match value {
+        Value.Scalar(n) => { return Value.Scalar(n); },
+        Value.Boolean(b) => { return Value.Boolean(b); },
+        Value.Variant(v) => {
+            let payload: Option[Int] = none[Int]();
+            match v.payload { Option.Some(n) => { payload = some[Int](n); }, Option.None => {} }
+            return Value.Variant(EnumValue { ty: copy_bytes(&v.ty), case_name: copy_bytes(&v.case_name), payload: payload });
+        }
+    }
+}
+fn numeric(value: &Value) -> Result[Int,Failure] {
+    match value {
+        Value.Scalar(n) => { return ok[Int,Failure](n); },
+        Value.Boolean(b) => { return err[Int,Failure](Failure.InvalidSource); },
+        Value.Variant(v) => { return err[Int,Failure](Failure.InvalidSource); }
+    }
+}
+fn boolean(value: &Value) -> Result[Bool,Failure] {
+    match value {
+        Value.Boolean(b) => { return ok[Bool,Failure](b); },
+        Value.Scalar(n) => { return err[Bool,Failure](Failure.InvalidSource); },
+        Value.Variant(v) => { return err[Bool,Failure](Failure.InvalidSource); }
+    }
+}
+fn value_equal(first: &Value, second: &Value) -> Bool {
+    match first {
+        Value.Scalar(a) => {
+            match second { Value.Scalar(b) => { return a == b; }, Value.Boolean(b) => { return false; }, Value.Variant(v) => { return false; } }
+        },
+        Value.Boolean(a) => {
+            match second { Value.Boolean(b) => { return a == b; }, Value.Scalar(b) => { return false; }, Value.Variant(v) => { return false; } }
+        },
+        Value.Variant(a) => {
+            match second {
+                Value.Variant(b) => {
+                    if !equal(&a.ty,&b.ty) || !equal(&a.case_name,&b.case_name) { return false; } else {}
+                    match a.payload {
+                        Option.None => { match b.payload { Option.None => { return true; }, Option.Some(v) => { return false; } } },
+                        Option.Some(n) => { match b.payload { Option.None => { return false; }, Option.Some(v) => { return n == v; } } }
+                    }
+                },
+                Value.Scalar(b) => { return false; },
+                Value.Boolean(b) => { return false; }
+            }
+        }
+    }
+}
+fn max_int() -> Int { return 9223372036854775807; }
+fn min_int() -> Int { return -9223372036854775807-1; }
+fn checked_neg(a: Int) -> Result[Int,Failure] {
+    if a == min_int() { return err[Int,Failure](Failure.Arithmetic); } else {}
+    return ok[Int,Failure](0-a);
+}
+fn checked_add(a: Int, b: Int) -> Result[Int,Failure] {
+    if b > 0 && a > max_int()-b { return err[Int,Failure](Failure.Arithmetic); } else {}
+    if b < 0 && a < min_int()-b { return err[Int,Failure](Failure.Arithmetic); } else {}
+    return ok[Int,Failure](a+b);
+}
+fn checked_sub(a: Int, b: Int) -> Result[Int,Failure] {
+    if b < 0 && a > max_int()+b { return err[Int,Failure](Failure.Arithmetic); } else {}
+    if b > 0 && a < min_int()+b { return err[Int,Failure](Failure.Arithmetic); } else {}
+    return ok[Int,Failure](a-b);
+}
+fn checked_mul(a: Int, b: Int) -> Result[Int,Failure] {
+    if a == 0 || b == 0 { return ok[Int,Failure](0); } else {}
+    if a == min_int() && b == -1 { return err[Int,Failure](Failure.Arithmetic); } else {}
+    if b == min_int() && a == -1 { return err[Int,Failure](Failure.Arithmetic); } else {}
+    if a > 0 && b > 0 && a > max_int()/b { return err[Int,Failure](Failure.Arithmetic); } else {}
+    if a > 0 && b < 0 && b < min_int()/a { return err[Int,Failure](Failure.Arithmetic); } else {}
+    if a < 0 && b > 0 && a < min_int()/b { return err[Int,Failure](Failure.Arithmetic); } else {}
+    if a < 0 && b < 0 && a < max_int()/b { return err[Int,Failure](Failure.Arithmetic); } else {}
+    return ok[Int,Failure](a*b);
+}
+fn scalar_binary(op: Int, left: &Value, right: &Value) -> Result[Value,Failure] {
+    if op == 8 || op == 9 {
+        let same: Bool = value_equal(left,right);
+        if op == 9 { same = !same; }
+        return ok[Value,Failure](Value.Boolean(same));
+    } else {}
+    if op == 10 || op == 11 {
+        let a: Bool = false; let b: Bool = false;
+        match boolean(left) { Result.Ok(v) => { a = v; }, Result.Err(e) => { return err[Value,Failure](e); } }
+        match boolean(right) { Result.Ok(v) => { b = v; }, Result.Err(e) => { return err[Value,Failure](e); } }
+        if op == 10 { return ok[Value,Failure](Value.Boolean(a && b)); } else { return ok[Value,Failure](Value.Boolean(a || b)); }
+    } else {}
+    let a: Int = 0; let b: Int = 0;
+    match numeric(left) { Result.Ok(v) => { a = v; }, Result.Err(e) => { return err[Value,Failure](e); } }
+    match numeric(right) { Result.Ok(v) => { b = v; }, Result.Err(e) => { return err[Value,Failure](e); } }
+    if op == 1 {
+        match checked_add(a,b) { Result.Ok(v) => { return ok[Value,Failure](Value.Scalar(v)); }, Result.Err(e) => { return err[Value,Failure](e); } }
+    } else {}
+    if op == 2 {
+        match checked_sub(a,b) { Result.Ok(v) => { return ok[Value,Failure](Value.Scalar(v)); }, Result.Err(e) => { return err[Value,Failure](e); } }
+    } else {}
+    if op == 3 {
+        match checked_mul(a,b) { Result.Ok(v) => { return ok[Value,Failure](Value.Scalar(v)); }, Result.Err(e) => { return err[Value,Failure](e); } }
+    } else {}
+    if op == 4 { return ok[Value,Failure](Value.Boolean(a < b)); } else {}
+    if op == 5 { return ok[Value,Failure](Value.Boolean(a <= b)); } else {}
+    if op == 6 { return ok[Value,Failure](Value.Boolean(a > b)); } else {}
+    if op == 7 { return ok[Value,Failure](Value.Boolean(a >= b)); } else {}
+    return err[Value,Failure](Failure.InvalidSource);
+}
+fn type_index(program: &Ast.Program, ty: &Bytes) -> Int {
+    for i in 0..length(program.types) {
+        let name: Bytes = Ast.text(program,&at(program.types,i).name,at(program.types,i).name.length);
+        if equal(&name,ty) { return i; } else {}
+    }
+    return -1;
+}
+fn case_index(program: &Ast.Program, ty: &Bytes, case_name: &Bytes) -> Int {
+    let index: Int = type_index(program,ty);
+    if index < 0 { return -1; } else {}
+    match at(program.types,index).shape {
+        Ast.TypeShape.Enum(cases) => {
+            for j in 0..length(cases) {
+                if equal(&Ast.text(program,&at(cases,j),at(cases,j).length),case_name) { return j; } else {}
+            }
+        },
+        Ast.TypeShape.Range(v) => {}, Ast.TypeShape.Decimal(v) => {}, Ast.TypeShape.BigInt(v) => {},
+        Ast.TypeShape.Text(v) => {}, Ast.TypeShape.Bytes(v) => {}, Ast.TypeShape.Secret(v) => {},
+        Ast.TypeShape.Option(v) => {}, Ast.TypeShape.Result(v) => {}, Ast.TypeShape.Record(v) => {},
+        Ast.TypeShape.Collection(v) => {}, Ast.TypeShape.Variant(v) => {}
+    }
+    return -1;
+}
+pub fn decode(program: &Ast.Program, ty: &Bytes, value: Int) -> Result[Value,Failure] {
+    if equal(ty,"Bool") {
+        if value == 0 { return ok[Value,Failure](Value.Boolean(false)); } else {}
+        if value == 1 { return ok[Value,Failure](Value.Boolean(true)); } else {}
+        return err[Value,Failure](Failure.InvalidValue);
+    } else {}
+    let index: Int = type_index(program,ty);
+    if index < 0 { return err[Value,Failure](Failure.InvalidSource); } else {}
+    match at(program.types,index).shape {
+        Ast.TypeShape.Range(range) => {
+            if value >= range.min && value <= range.max { return ok[Value,Failure](Value.Scalar(value)); } else {}
+        },
+        Ast.TypeShape.Enum(cases) => {
+            if value >= 0 && value < length(cases) {
+                let case_name: Bytes = Ast.text(program,&at(cases,value),at(cases,value).length);
+                return ok[Value,Failure](Value.Variant(EnumValue { ty: copy_bytes(ty), case_name: case_name, payload: none[Int]() }));
+            } else {}
+        },
+        Ast.TypeShape.Decimal(v) => {}, Ast.TypeShape.BigInt(v) => {}, Ast.TypeShape.Text(v) => {},
+        Ast.TypeShape.Bytes(v) => {}, Ast.TypeShape.Secret(v) => {}, Ast.TypeShape.Option(v) => {},
+        Ast.TypeShape.Result(v) => {}, Ast.TypeShape.Record(v) => {}, Ast.TypeShape.Collection(v) => {},
+        Ast.TypeShape.Variant(v) => {}
+    }
+    return err[Value,Failure](Failure.InvalidValue);
+}
+pub fn encode(program: &Ast.Program, ty: &Bytes, value: &Value) -> Result[Int,Failure] {
+    match value {
+        Value.Boolean(b) => {
+            if equal(ty,"Bool") {
+                let number: Int = 0;
+                if b { number = 1; }
+                return ok[Int,Failure](number);
+            }
+            return err[Int,Failure](Failure.InvalidValue);
+        },
+        Value.Scalar(n) => {
+            match decode(program,ty,n) {
+                Result.Ok(v) => { match v { Value.Scalar(m) => { return ok[Int,Failure](n); }, Value.Boolean(b) => {}, Value.Variant(x) => {} } },
+                Result.Err(e) => { return err[Int,Failure](e); }
+            }
+            return err[Int,Failure](Failure.InvalidValue);
+        },
+        Value.Variant(v) => {
+            if !equal(ty,&v.ty) { return err[Int,Failure](Failure.InvalidValue); } else {}
+            match v.payload { Option.Some(n) => { return err[Int,Failure](Failure.InvalidValue); }, Option.None => {} }
+            let ordinal: Int = case_index(program,ty,&v.case_name);
+            if ordinal >= 0 { return ok[Int,Failure](ordinal); } else { return err[Int,Failure](Failure.InvalidValue); }
+        }
+    }
+}
+pub fn empty(row_capacity: Int, ledger_capacity: Int) -> Durable {
+    return Durable { rows: seq[Row](row_capacity), ledger: seq[Entry](ledger_capacity), row_capacity: row_capacity, ledger_capacity: ledger_capacity };
+}
+fn find_slot(env: &Seq[Slot], name: &Bytes, visible_base: Int) -> Int {
+    if visible_base < 0 || visible_base > length(env) { return -1; } else {}
+    for i in 0..length(env)-visible_base {
+        let j: Int = length(env)-i-1;
+        if equal(&at(env,j).name,name) { return j; } else {}
+    }
+    return -1;
+}
+fn function_index(program: &Ast.Program, name: &Ast.Span) -> Int {
+    let text: Bytes = Ast.text(program,name,name.length);
+    for i in 0..length(program.functions) {
+        if equal(&Ast.text(program,&at(program.functions,i).name,at(program.functions,i).name.length),&text) { return i; } else {}
+    }
+    return -1;
+}
+// Tasks are explicit continuation frames. kind 1 eval, 2 neg, 3 not,
+// 4 binary-left, 5 binary-right, 6 if, 7 match-end, 8 scoped-end,
+// 9 call-argument, 10 precondition, 11 body, 12 postcondition, 13 constructor.
+record Task { kind: Int; node: Int; index: Int; phase: Int; scope: Int; function: Int; saved: Value; }
+fn task(work: &mut Seq[Task], kind: Int, node: Int, index: Int, phase: Int, scope: Int, function: Int, saved: Value) -> Int {
+    return append_to[Task](&mut work,Task { kind: kind, node: node, index: index, phase: phase, scope: scope, function: function, saved: saved });
+}
+fn next_node(work: &mut Seq[Task], id: Int) -> Int { return task(&mut work,1,id,0,0,0,0,Value.Scalar(0)); }
+fn type_value(program: &Ast.Program, ty: &Bytes, value: &Value) -> Result[Int,Failure] {
+    let index: Int = type_index(program,ty);
+    if index >= 0 {
+        match at(program.types,index).shape {
+            Ast.TypeShape.Option(inner) => {
+                match value {
+                    Value.Variant(v) => {
+                        if !equal(&v.ty,ty) { return err[Int,Failure](Failure.InvalidValue); } else {}
+                        if equal(&v.case_name,"None") {
+                            match v.payload { Option.None => { return ok[Int,Failure](0); }, Option.Some(n) => { return err[Int,Failure](Failure.InvalidValue); } }
+                        } else {}
+                        if equal(&v.case_name,"Some") {
+                            match v.payload {
+                                Option.Some(n) => {
+                                    match decode(program,&Ast.text(program,&inner,inner.length),n) {
+                                        Result.Ok(x) => { return ok[Int,Failure](n); },
+                                        Result.Err(e) => { return err[Int,Failure](e); }
+                                    }
+                                },
+                                Option.None => { return err[Int,Failure](Failure.InvalidValue); }
+                            }
+                        } else {}
+                    },
+                    Value.Scalar(n) => {}, Value.Boolean(b) => {}
+                }
+                return err[Int,Failure](Failure.InvalidValue);
+            },
+            Ast.TypeShape.Result(shape) => {
+                match value {
+                    Value.Variant(v) => {
+                        if !equal(&v.ty,ty) { return err[Int,Failure](Failure.InvalidValue); } else {}
+                        let inner: Bytes = bytes(length(program.source));
+                        if equal(&v.case_name,"Ok") {
+                            Buffers.append(&mut inner,&Ast.text(program,&shape.ok_type,shape.ok_type.length));
+                        } else {
+                            if equal(&v.case_name,"Err") { Buffers.append(&mut inner,&Ast.text(program,&shape.err_type,shape.err_type.length)); } else { return err[Int,Failure](Failure.InvalidValue); }
+                        }
+                        match v.payload {
+                            Option.None => { return err[Int,Failure](Failure.InvalidValue); },
+                            Option.Some(n) => {
+                                match decode(program,&inner,n) {
+                                    Result.Ok(x) => { return ok[Int,Failure](n); },
+                                    Result.Err(e) => { return err[Int,Failure](e); }
+                                }
+                            }
+                        }
+                    },
+                    Value.Scalar(n) => {}, Value.Boolean(b) => {}
+                }
+                return err[Int,Failure](Failure.InvalidValue);
+            },
+            Ast.TypeShape.Range(v) => {}, Ast.TypeShape.Enum(v) => {}, Ast.TypeShape.Decimal(v) => {},
+            Ast.TypeShape.BigInt(v) => {}, Ast.TypeShape.Text(v) => {}, Ast.TypeShape.Bytes(v) => {},
+            Ast.TypeShape.Secret(v) => {}, Ast.TypeShape.Record(v) => {}, Ast.TypeShape.Collection(v) => {},
+            Ast.TypeShape.Variant(v) => {}
+        }
+    } else {}
+    return encode(program,ty,value);
+}
+
+fn make_constructor(program: &Ast.Program, ty_span: &Ast.Span, case_span: &Ast.Span, payload: Option[Value]) -> Result[Value,Failure] {
+    let ty: Bytes = Ast.text(program,ty_span,ty_span.length);
+    let case_name: Bytes = Ast.text(program,case_span,case_span.length);
+    let index: Int = type_index(program,&ty);
+    if index < 0 { return err[Value,Failure](Failure.InvalidSource); } else {}
+    match at(program.types,index).shape {
+        Ast.TypeShape.Enum(cases) => {
+            match payload { Option.Some(value) => { return err[Value,Failure](Failure.InvalidSource); }, Option.None => {} }
+            if case_index(program,&ty,&case_name) < 0 { return err[Value,Failure](Failure.InvalidSource); } else {}
+            return ok[Value,Failure](Value.Variant(EnumValue { ty: ty, case_name: case_name, payload: none[Int]() }));
+        },
+        Ast.TypeShape.Option(inner) => {
+            if equal(&case_name,"None") {
+                match payload { Option.Some(value) => { return err[Value,Failure](Failure.InvalidSource); }, Option.None => {} }
+                return ok[Value,Failure](Value.Variant(EnumValue { ty: ty, case_name: case_name, payload: none[Int]() }));
+            } else {}
+            if equal(&case_name,"Some") {
+                match payload {
+                    Option.None => { return err[Value,Failure](Failure.InvalidSource); },
+                    Option.Some(value) => {
+                        let encoded: Int = 0;
+                        match type_value(program,&Ast.text(program,&inner,inner.length),&value) {
+                            Result.Ok(n) => { encoded = n; }, Result.Err(e) => { return err[Value,Failure](e); }
+                        }
+                        return ok[Value,Failure](Value.Variant(EnumValue { ty: ty, case_name: case_name, payload: some[Int](encoded) }));
+                    }
+                }
+            } else {}
+        },
+        Ast.TypeShape.Result(shape) => {
+            let inner: Ast.Span = Ast.Span { start: shape.ok_type.start, length: shape.ok_type.length, line: shape.ok_type.line };
+            if equal(&case_name,"Err") { inner = Ast.Span { start: shape.err_type.start, length: shape.err_type.length, line: shape.err_type.line }; } else {
+                if !equal(&case_name,"Ok") { return err[Value,Failure](Failure.InvalidSource); } else {}
+            }
+            match payload {
+                Option.None => { return err[Value,Failure](Failure.InvalidSource); },
+                Option.Some(value) => {
+                    match type_value(program,&Ast.text(program,&inner,inner.length),&value) {
+                        Result.Ok(n) => { return ok[Value,Failure](Value.Variant(EnumValue { ty: ty, case_name: case_name, payload: some[Int](n) })); },
+                        Result.Err(e) => { return err[Value,Failure](e); }
+                    }
+                }
+            }
+        },
+        Ast.TypeShape.Range(v) => {}, Ast.TypeShape.Decimal(v) => {}, Ast.TypeShape.BigInt(v) => {},
+        Ast.TypeShape.Text(v) => {}, Ast.TypeShape.Bytes(v) => {}, Ast.TypeShape.Secret(v) => {},
+        Ast.TypeShape.Record(v) => {}, Ast.TypeShape.Collection(v) => {}, Ast.TypeShape.Variant(v) => {}
+    }
+    return err[Value,Failure](Failure.InvalidSource);
+}
+
+fn payload_type(program: &Ast.Program, ty: &Bytes, case_name: &Bytes) -> Result[Bytes,Failure] {
+    let index: Int = type_index(program,ty);
+    if index < 0 { return err[Bytes,Failure](Failure.InvalidSource); } else {}
+    match at(program.types,index).shape {
+        Ast.TypeShape.Option(inner) => {
+            if equal(case_name,"Some") { return ok[Bytes,Failure](Ast.text(program,&inner,inner.length)); } else {}
+        },
+        Ast.TypeShape.Result(shape) => {
+            if equal(case_name,"Ok") { return ok[Bytes,Failure](Ast.text(program,&shape.ok_type,shape.ok_type.length)); } else {}
+            if equal(case_name,"Err") { return ok[Bytes,Failure](Ast.text(program,&shape.err_type,shape.err_type.length)); } else {}
+        },
+        Ast.TypeShape.Range(x) => {}, Ast.TypeShape.Enum(x) => {}, Ast.TypeShape.Decimal(x) => {},
+        Ast.TypeShape.BigInt(x) => {}, Ast.TypeShape.Text(x) => {}, Ast.TypeShape.Bytes(x) => {},
+        Ast.TypeShape.Secret(x) => {}, Ast.TypeShape.Record(x) => {}, Ast.TypeShape.Collection(x) => {},
+        Ast.TypeShape.Variant(x) => {}
+    }
+    return err[Bytes,Failure](Failure.InvalidSource);
+}
+
+pub fn expression(program: &Ast.Program, root: &Ast.ExprId, original: &Seq[Slot]) -> Result[Value,Failure] {
+    if root.index < 0 || root.index >= length(program.exprs) { return err[Value,Failure](Failure.InvalidSource); } else {}
+    let cap: Int = length(program.exprs) * (length(program.functions)+1) * 32 + 1024;
+    let env: Seq[Slot] = seq[Slot](length(original)+cap);
+    for j in 0..length(original) {
+        append_to[Slot](&mut env,Slot { name: copy_bytes(&at(original,j).name), value: copy_value(&at(original,j).value) });
+    }
+    let work: Seq[Task] = seq[Task](cap);
+    let values: Seq[Value] = seq[Value](cap);
+    let arguments: Seq[Value] = seq[Value](cap);
+    let visible_base: Int = 0;
+    next_node(&mut work,root.index);
+    loop cap {
+        if length(work) == 0 { break; } else {}
+        let frame: Task = pop[Task](&mut work);
+        if frame.kind == 1 {
+            if frame.node < 0 || frame.node >= length(program.exprs) { return err[Value,Failure](Failure.InvalidSource); } else {}
+            match at(program.exprs,frame.node).kind {
+                Ast.ExprKind.Integer(n) => { append_to[Value](&mut values,Value.Scalar(n)); },
+                Ast.ExprKind.Boolean(b) => { append_to[Value](&mut values,Value.Boolean(b)); },
+                Ast.ExprKind.Variable(v) => {
+                    let name: Bytes = Ast.text(program,&v.name,v.name.length);
+                    let position: Int = find_slot(&env,&name,visible_base);
+                    if position < 0 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                    append_to[Value](&mut values,copy_value(&at(env,position).value));
+                },
+                Ast.ExprKind.Member(v) => {
+                    if v.value.index < 0 || v.value.index >= frame.node { return err[Value,Failure](Failure.InvalidSource); } else {}
+                    match at(program.exprs,v.value.index).kind {
+                        Ast.ExprKind.Variable(receiver) => {
+                            match make_constructor(program,&receiver.name,&v.field,none[Value]()) {
+                                Result.Ok(value) => { append_to[Value](&mut values,value); }, Result.Err(e) => { return err[Value,Failure](e); }
+                            }
+                        },
+                        Ast.ExprKind.Integer(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Boolean(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Construct(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Negative(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Not(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Record(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Member(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Convert(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Narrow(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Decimal(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.BigInt(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Rescale(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Round(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Multiply(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Divide(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Text(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.BytesLiteral(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Collection(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.CollectionOp(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Length(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Binary(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Call(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.If(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Match(x) => { return err[Value,Failure](Failure.InvalidSource); }
+                    }
+                },
+                Ast.ExprKind.Construct(x) => {
+                    match x.payload {
+                        Option.Some(child) => {
+                            task(&mut work,13,frame.node,0,0,0,0,Value.Scalar(0));
+                            next_node(&mut work,child.index);
+                        },
+                        Option.None => {
+                            match make_constructor(program,&x.ty,&x.case_name,none[Value]()) {
+                                Result.Ok(value) => { append_to[Value](&mut values,value); }, Result.Err(e) => { return err[Value,Failure](e); }
+                            }
+                        }
+                    }
+                },
+                Ast.ExprKind.Negative(x) => { task(&mut work,2,frame.node,0,0,0,0,Value.Scalar(0)); next_node(&mut work,x.index); },
+                Ast.ExprKind.Not(x) => { task(&mut work,3,frame.node,0,0,0,0,Value.Scalar(0)); next_node(&mut work,x.index); },
+                Ast.ExprKind.Binary(x) => { task(&mut work,4,frame.node,0,0,0,0,Value.Scalar(0)); next_node(&mut work,x.left.index); },
+                Ast.ExprKind.If(x) => { task(&mut work,6,frame.node,0,0,0,0,Value.Scalar(0)); next_node(&mut work,x.condition.index); },
+                Ast.ExprKind.Match(x) => { task(&mut work,7,frame.node,0,0,0,0,Value.Scalar(0)); next_node(&mut work,x.value.index); },
+                Ast.ExprKind.Call(x) => {
+                    let fi: Int = function_index(program,&x.name);
+                    if fi < 0 || length(x.args) != length(at(program.functions,fi).params) { return err[Value,Failure](Failure.InvalidSource); } else {}
+                    if length(x.args) > 0 {
+                        task(&mut work,9,frame.node,0,length(arguments),length(env),fi,Value.Scalar(0));
+                        next_node(&mut work,at(x.args,0).index);
+                    } else {
+                        let caller_base: Int = visible_base;
+                        visible_base = length(env);
+                        if length(at(program.functions,fi).requires) > 0 {
+                            task(&mut work,10,frame.node,0,caller_base,length(env),fi,Value.Scalar(0));
+                            next_node(&mut work,at(at(program.functions,fi).requires,0).expr.index);
+                        } else {
+                            task(&mut work,11,frame.node,0,caller_base,length(env),fi,Value.Scalar(0));
+                            next_node(&mut work,at(program.functions,fi).body.index);
+                        }
+                    }
+                },
+                Ast.ExprKind.Record(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Convert(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Narrow(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Decimal(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.BigInt(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Rescale(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Round(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Multiply(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Divide(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Text(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.BytesLiteral(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Collection(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.CollectionOp(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                Ast.ExprKind.Length(x) => { return err[Value,Failure](Failure.InvalidSource); }
+            }
+        } else {
+            if frame.kind == 2 || frame.kind == 3 {
+                if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                let value: Value = pop[Value](&mut values);
+                if frame.kind == 2 {
+                    let n: Int = 0;
+                    match numeric(&value) { Result.Ok(x) => { n = x; }, Result.Err(e) => { return err[Value,Failure](e); } }
+                    match checked_neg(n) {
+                        Result.Ok(x) => { append_to[Value](&mut values,Value.Scalar(x)); },
+                        Result.Err(e) => { return err[Value,Failure](e); }
+                    }
+                } else {
+                    match boolean(&value) {
+                        Result.Ok(b) => { append_to[Value](&mut values,Value.Boolean(!b)); },
+                        Result.Err(e) => { return err[Value,Failure](e); }
+                    }
+                }
+            } else {
+                if frame.kind == 4 {
+                    if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                    let left: Value = pop[Value](&mut values);
+                    match at(program.exprs,frame.node).kind {
+                        Ast.ExprKind.Binary(x) => {
+                            if x.op == 10 || x.op == 11 {
+                                match boolean(&left) {
+                                    Result.Ok(b) => {
+                                        if x.op == 10 && !b { append_to[Value](&mut values,Value.Boolean(false)); continue; } else {}
+                                        if x.op == 11 && b { append_to[Value](&mut values,Value.Boolean(true)); continue; } else {}
+                                    },
+                                    Result.Err(e) => { return err[Value,Failure](e); }
+                                }
+                            } else {}
+                            task(&mut work,5,frame.node,0,0,0,0,left);
+                            next_node(&mut work,x.right.index);
+                        },
+                        Ast.ExprKind.Integer(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Boolean(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Variable(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Construct(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Negative(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Not(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Record(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Member(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Convert(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Narrow(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Decimal(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.BigInt(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Rescale(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Round(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Multiply(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Divide(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Text(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.BytesLiteral(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Collection(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.CollectionOp(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Length(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Call(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.If(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                        Ast.ExprKind.Match(x) => { return err[Value,Failure](Failure.InvalidSource); }
+                    }
+                } else {
+                    if frame.kind == 5 {
+                        if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                        let right: Value = pop[Value](&mut values);
+                        match at(program.exprs,frame.node).kind {
+                            Ast.ExprKind.Binary(x) => {
+                                match scalar_binary(x.op,&frame.saved,&right) {
+                                    Result.Ok(value) => { append_to[Value](&mut values,value); },
+                                    Result.Err(e) => { return err[Value,Failure](e); }
+                                }
+                            },
+                            Ast.ExprKind.Integer(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Boolean(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Variable(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Construct(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Negative(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Not(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Record(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Member(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Convert(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Narrow(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Decimal(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.BigInt(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Rescale(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Round(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Multiply(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Divide(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Text(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.BytesLiteral(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Collection(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.CollectionOp(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Length(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Call(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.If(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                            Ast.ExprKind.Match(x) => { return err[Value,Failure](Failure.InvalidSource); }
+                        }
+                    } else {
+                        if frame.kind == 6 {
+                            if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                            let condition: Value = pop[Value](&mut values);
+                            let chosen: Bool = false;
+                            match boolean(&condition) { Result.Ok(b) => { chosen = b; }, Result.Err(e) => { return err[Value,Failure](e); } }
+                            match at(program.exprs,frame.node).kind {
+                                Ast.ExprKind.If(x) => {
+                                    if chosen { next_node(&mut work,x.yes.index); } else { next_node(&mut work,x.no.index); }
+                                },
+                                Ast.ExprKind.Integer(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Boolean(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Variable(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Construct(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Negative(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Not(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Record(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Member(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Convert(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Narrow(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Decimal(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.BigInt(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Rescale(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Round(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Multiply(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Divide(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Text(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.BytesLiteral(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Collection(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.CollectionOp(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Length(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Binary(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Call(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                Ast.ExprKind.Match(x) => { return err[Value,Failure](Failure.InvalidSource); }
+                            }
+                        } else {
+                            if frame.kind == 7 {
+                                if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                                let chosen: Value = pop[Value](&mut values);
+                                match chosen {
+                                    Value.Variant(v) => {
+                                        match at(program.exprs,frame.node).kind {
+                                            Ast.ExprKind.Match(x) => {
+                                                let found: Bool = false;
+                                                for j in 0..length(x.arms) {
+                                                    let ty: Bytes = Ast.text(program,&at(x.arms,j).ty,at(x.arms,j).ty.length);
+                                                    let case_name: Bytes = Ast.text(program,&at(x.arms,j).case_name,at(x.arms,j).case_name.length);
+                                                    if equal(&v.ty,&ty) && equal(&v.case_name,&case_name) {
+                                                        let before: Int = length(env);
+                                                        match at(x.arms,j).binding {
+                                                            Option.None => {
+                                                                match v.payload { Option.Some(n) => { return err[Value,Failure](Failure.InvalidSource); }, Option.None => {} }
+                                                            },
+                                                            Option.Some(binding) => {
+                                                                match v.payload {
+                                                                    Option.None => { return err[Value,Failure](Failure.InvalidSource); },
+                                                                    Option.Some(n) => {
+                                                                        let inner: Bytes = bytes(length(program.source));
+                                                                        match payload_type(program,&v.ty,&v.case_name) {
+                                                                            Result.Ok(value) => { inner = value; },
+                                                                            Result.Err(e) => { return err[Value,Failure](e); }
+                                                                        }
+                                                                        let decoded: Value = Value.Scalar(0);
+                                                                        match decode(program,&inner,n) {
+                                                                            Result.Ok(value) => { decoded = value; },
+                                                                            Result.Err(e) => { return err[Value,Failure](e); }
+                                                                        }
+                                                                        let bound: Bytes = Ast.text(program,&binding,binding.length);
+                                                                        append_to[Slot](&mut env,Slot { name: bound, value: decoded });
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        task(&mut work,8,frame.node,0,0,before,0,Value.Scalar(0));
+                                                        next_node(&mut work,at(x.arms,j).value.index);
+                                                        found = true;
+                                                        break;
+                                                    } else {}
+                                                }
+                                                if !found { return err[Value,Failure](Failure.InvalidSource); } else {}
+                                            },
+                                            Ast.ExprKind.Integer(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Boolean(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Variable(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Construct(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Negative(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Not(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Record(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Member(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Convert(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Narrow(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Decimal(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.BigInt(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Rescale(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Round(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Multiply(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Divide(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Text(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.BytesLiteral(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Collection(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.CollectionOp(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Length(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Binary(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Call(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.If(x) => { return err[Value,Failure](Failure.InvalidSource); }
+                                        }
+                                    },
+                                    Value.Scalar(n) => { return err[Value,Failure](Failure.InvalidSource); },
+                                    Value.Boolean(b) => { return err[Value,Failure](Failure.InvalidSource); }
+                                }
+                            } else {
+                                if frame.kind == 8 { truncate[Slot](&mut env,frame.scope); } else {
+                                    if frame.kind == 9 {
+                                        if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                                        append_to[Value](&mut arguments,pop[Value](&mut values));
+                                        match at(program.exprs,frame.node).kind {
+                                            Ast.ExprKind.Call(x) => {
+                                                let next: Int = frame.index + 1;
+                                                if next < length(x.args) {
+                                                    task(&mut work,9,frame.node,next,frame.phase,frame.scope,frame.function,Value.Scalar(0));
+                                                    next_node(&mut work,at(x.args,next).index);
+                                                } else {
+                                                    for pi in 0..length(at(program.functions,frame.function).params) {
+                                                        let param_ty: Bytes = Ast.text(program,&at(at(program.functions,frame.function).params,pi).ty,at(at(program.functions,frame.function).params,pi).ty.length);
+                                                        match type_value(program,&param_ty,&at(arguments,frame.phase+pi)) {
+                                                            Result.Ok(n) => {}, Result.Err(e) => { return err[Value,Failure](e); }
+                                                        }
+                                                        let param_name: Bytes = Ast.text(program,&at(at(program.functions,frame.function).params,pi).name,at(at(program.functions,frame.function).params,pi).name.length);
+                                                        append_to[Slot](&mut env,Slot { name: param_name, value: copy_value(&at(arguments,frame.phase+pi)) });
+                                                    }
+                                                    truncate[Value](&mut arguments,frame.phase);
+                                                    let caller_base: Int = visible_base;
+                                                    visible_base = frame.scope;
+                                                    if length(at(program.functions,frame.function).requires) > 0 {
+                                                        task(&mut work,10,frame.node,0,caller_base,frame.scope,frame.function,Value.Scalar(0));
+                                                        next_node(&mut work,at(at(program.functions,frame.function).requires,0).expr.index);
+                                                    } else {
+                                                        task(&mut work,11,frame.node,0,caller_base,frame.scope,frame.function,Value.Scalar(0));
+                                                        next_node(&mut work,at(program.functions,frame.function).body.index);
+                                                    }
+                                                }
+                                            },
+                                            Ast.ExprKind.Integer(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Boolean(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Variable(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Construct(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Negative(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Not(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Record(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Member(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Convert(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Narrow(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Decimal(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.BigInt(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Rescale(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Round(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Multiply(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Divide(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Text(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.BytesLiteral(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Collection(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.CollectionOp(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Length(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Binary(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.If(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                            Ast.ExprKind.Match(x) => { return err[Value,Failure](Failure.InvalidSource); }
+                                        }
+                                    } else {
+                                        if frame.kind == 10 || frame.kind == 12 {
+                                            if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                                            let condition: Value = pop[Value](&mut values);
+                                            let passes: Bool = false;
+                                            match boolean(&condition) { Result.Ok(b) => { passes = b; }, Result.Err(e) => { return err[Value,Failure](e); } }
+                                            if !passes {
+                                                if frame.kind == 10 {
+                                                    let label: Bytes = Ast.text(program,&at(at(program.functions,frame.function).requires,frame.index).name,at(at(program.functions,frame.function).requires,frame.index).name.length);
+                                                    return err[Value,Failure](Failure.Guard(label));
+                                                } else {
+                                                    let label: Bytes = Ast.text(program,&at(at(program.functions,frame.function).ensures,frame.index).name,at(at(program.functions,frame.function).ensures,frame.index).name.length);
+                                                    return err[Value,Failure](Failure.Guard(label));
+                                                }
+                                            } else {}
+                                            let next: Int = frame.index+1;
+                                            if frame.kind == 10 {
+                                                if next < length(at(program.functions,frame.function).requires) {
+                                                    task(&mut work,10,frame.node,next,frame.phase,frame.scope,frame.function,Value.Scalar(0));
+                                                    next_node(&mut work,at(at(program.functions,frame.function).requires,next).expr.index);
+                                                } else {
+                                                    task(&mut work,11,frame.node,0,frame.phase,frame.scope,frame.function,Value.Scalar(0));
+                                                    next_node(&mut work,at(program.functions,frame.function).body.index);
+                                                }
+                                            } else {
+                                                if next < length(at(program.functions,frame.function).ensures) {
+                                                    task(&mut work,12,frame.node,next,frame.phase,frame.scope,frame.function,frame.saved);
+                                                    next_node(&mut work,at(at(program.functions,frame.function).ensures,next).expr.index);
+                                                } else {
+                                                    truncate[Slot](&mut env,frame.scope);
+                                                    visible_base = frame.phase;
+                                                    append_to[Value](&mut values,frame.saved);
+                                                }
+                                            }
+                                        } else {
+                                            if frame.kind == 11 {
+                                                if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                                                let result: Value = pop[Value](&mut values);
+                                                if length(at(program.functions,frame.function).ensures) > 0 {
+                                                    append_to[Slot](&mut env,Slot { name: "result", value: copy_value(&result) });
+                                                    task(&mut work,12,frame.node,0,frame.phase,frame.scope,frame.function,result);
+                                                    next_node(&mut work,at(at(program.functions,frame.function).ensures,0).expr.index);
+                                                } else {
+                                                    truncate[Slot](&mut env,frame.scope);
+                                                    visible_base = frame.phase;
+                                                    append_to[Value](&mut values,result);
+                                                }
+                                            } else {
+                                                if frame.kind == 13 {
+                                                    if length(values) < 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+                                                    let payload: Value = pop[Value](&mut values);
+                                                    match at(program.exprs,frame.node).kind {
+                                                        Ast.ExprKind.Construct(x) => {
+                                                            match make_constructor(program,&x.ty,&x.case_name,some[Value](payload)) {
+                                                                Result.Ok(value) => { append_to[Value](&mut values,value); },
+                                                                Result.Err(e) => { return err[Value,Failure](e); }
+                                                            }
+                                                        },
+                                                        Ast.ExprKind.Integer(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Boolean(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Variable(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Negative(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Not(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Record(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Member(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Convert(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Narrow(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Decimal(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.BigInt(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Rescale(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Round(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Multiply(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Divide(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Text(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.BytesLiteral(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Collection(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.CollectionOp(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Length(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Binary(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Call(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.If(x) => { return err[Value,Failure](Failure.InvalidSource); },
+                                                        Ast.ExprKind.Match(x) => { return err[Value,Failure](Failure.InvalidSource); }
+                                                    }
+                                                } else { return err[Value,Failure](Failure.InvalidSource); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if length(work) != 0 { return fail[Result[Value,Failure]]("abstract expression work budget exhausted"); } else {}
+    if length(values) != 1 { return err[Value,Failure](Failure.InvalidSource); } else {}
+    return ok[Value,Failure](pop[Value](&mut values));
+}
+
+pub fn new(program: &Ast.Program) -> Result[Int,Failure] {
+    match check_profile(program) {
+        Result.Ok(n) => { return ok[Int,Failure](0); },
+        Result.Err(reason) => { return err[Int,Failure](Failure.InvalidSource); }
+    }
+}
+fn table_index(program: &Ast.Program, name: &Bytes) -> Int {
+    for i in 0..length(program.tables) {
+        if equal(&Ast.text(program,&at(program.tables,i).name,at(program.tables,i).name.length),name) { return i; } else {}
+    }
+    return -1;
+}
+fn row_index(state: &Durable, table: &Bytes, id: Int) -> Int {
+    for i in 0..length(state.rows) {
+        if equal(&at(state.rows,i).table,table) && at(state.rows,i).id == id { return i; } else {}
+    }
+    return -1;
+}
+fn ledger_index(state: &Durable, key: &Bytes) -> Int {
+    for i in 0..length(state.ledger) {
+        if equal(&at(state.ledger,i).key,key) { return i; } else {}
+    }
+    return -1;
+}
+fn identity_equal(a: &Identity, b: &Identity) -> Bool {
+    if !equal(&a.table,&b.table) || a.id != b.id || !equal(&a.transition,&b.transition) || length(a.arguments) != length(b.arguments) { return false; } else {}
+    for i in 0..length(a.arguments) { if at(a.arguments,i) != at(b.arguments,i) { return false; } else {} }
+    return true;
+}
+fn copy_identity(value: &Identity) -> Identity {
+    return Identity { table: copy_bytes(&value.table), id: value.id, transition: copy_bytes(&value.transition), arguments: copy_ints(&value.arguments) };
+}
+fn action_index(program: &Ast.Program, table: Int, name: &Bytes) -> Int {
+    for i in 0..length(at(program.tables,table).transitions) {
+        if equal(&Ast.text(program,&at(at(program.tables,table).transitions,i).name,at(at(program.tables,table).transitions,i).name.length),name) { return i; } else {}
+    }
+    return -1;
+}
+fn authorization(program: &Ast.Program, table: Int, row: &Seq[Int], principal: &Option[Int]) -> Result[Int,Failure] {
+    if length(row) != length(at(program.tables,table).fields) { return err[Int,Failure](Failure.InvalidValue); } else {}
+    match at(program.tables,table).owner {
+        Option.None => { return ok[Int,Failure](0); },
+        Option.Some(owner) => {
+            let index: Int = -1;
+            for i in 0..length(at(program.tables,table).fields) {
+                let current: Bytes = Ast.text(program,&at(at(program.tables,table).fields,i).name,at(at(program.tables,table).fields,i).name.length);
+                if equal(&current,&Ast.text(program,&owner,owner.length)) { index = i; break; } else {}
+            }
+            if index < 0 { return err[Int,Failure](Failure.InvalidSource); } else {}
+            match principal {
+                Option.None => { return err[Int,Failure](Failure.Forbidden); },
+                Option.Some(id) => {
+                    if at(row,index) != id { return err[Int,Failure](Failure.Forbidden); } else {}
+                }
+            }
+        }
+    }
+    return ok[Int,Failure](0);
+}
+fn as_bool(value: Result[Value,Failure]) -> Result[Bool,Failure] {
+    match value {
+        Result.Ok(v) => { return boolean(&v); },
+        Result.Err(e) => { return err[Bool,Failure](e); }
+    }
+}
+fn row_env(program: &Ast.Program, table: Int, row: &Seq[Int]) -> Result[Seq[Slot],Failure] {
+    if length(row) != length(at(program.tables,table).fields) { return err[Seq[Slot],Failure](Failure.InvalidValue); } else {}
+    let env: Seq[Slot] = seq[Slot](length(row));
+    for i in 0..length(row) {
+        let ty: Bytes = Ast.text(program,&at(at(program.tables,table).fields,i).ty,at(at(program.tables,table).fields,i).ty.length);
+        let value: Value = Value.Scalar(0);
+        match decode(program,&ty,at(row,i)) { Result.Ok(v) => { value = v; }, Result.Err(e) => { return err[Seq[Slot],Failure](e); } }
+        let name: Bytes = bytes(at(at(program.tables,table).fields,i).name.length+4);
+        Buffers.append(&mut name,"row.");
+        Buffers.append(&mut name,&Ast.text(program,&at(at(program.tables,table).fields,i).name,at(at(program.tables,table).fields,i).name.length));
+        append_to[Slot](&mut env,Slot { name: name, value: value });
+    }
+    for i in 0..length(at(program.tables,table).invariants) {
+        match as_bool(expression(program,&at(at(program.tables,table).invariants,i).expr,&env)) {
+            Result.Ok(b) => { if !b { return err[Seq[Slot],Failure](Failure.InvalidValue); } else {} },
+            Result.Err(e) => { return err[Seq[Slot],Failure](e); }
+        }
+    }
+    return ok[Seq[Slot],Failure](env);
+}
+fn apply(program: &Ast.Program, table: Int, action: Int, old: &Seq[Int], args: &Seq[Int]) -> Result[Seq[Int],Failure] {
+    let env: Seq[Slot] = seq[Slot](length(old)+length(args));
+    match row_env(program,table,old) {
+        Result.Err(e) => { return err[Seq[Int],Failure](e); },
+        Result.Ok(row_values) => {
+            for i in 0..length(row_values) {
+                append_to[Slot](&mut env,Slot { name: copy_bytes(&at(row_values,i).name), value: copy_value(&at(row_values,i).value) });
+            }
+        }
+    }
+    if length(args) != length(at(at(program.tables,table).transitions,action).params) { return err[Seq[Int],Failure](Failure.InvalidValue); } else {}
+    for i in 0..length(args) {
+        let ty: Bytes = Ast.text(program,&at(at(at(program.tables,table).transitions,action).params,i).ty,at(at(at(program.tables,table).transitions,action).params,i).ty.length);
+        let value: Value = Value.Scalar(0);
+        match decode(program,&ty,at(args,i)) { Result.Ok(v) => { value = v; }, Result.Err(e) => { return err[Seq[Int],Failure](e); } }
+        let name: Bytes = Ast.text(program,&at(at(at(program.tables,table).transitions,action).params,i).name,at(at(at(program.tables,table).transitions,action).params,i).name.length);
+        append_to[Slot](&mut env,Slot { name: name, value: value });
+    }
+    for i in 0..length(at(at(program.tables,table).transitions,action).requires) {
+        match as_bool(expression(program,&at(at(at(program.tables,table).transitions,action).requires,i).expr,&env)) {
+            Result.Ok(b) => {
+                if !b {
+                    let label: Bytes = Ast.text(program,&at(at(at(program.tables,table).transitions,action).requires,i).name,at(at(at(program.tables,table).transitions,action).requires,i).name.length);
+                    return err[Seq[Int],Failure](Failure.Guard(label));
+                } else {}
+            },
+            Result.Err(e) => { return err[Seq[Int],Failure](e); }
+        }
+    }
+    let next: Seq[Int] = copy_ints(old);
+    for i in 0..length(at(program.tables,table).fields) {
+        let field: Bytes = Ast.text(program,&at(at(program.tables,table).fields,i).name,at(at(program.tables,table).fields,i).name.length);
+        let assign: Int = -1;
+        for j in 0..length(at(at(program.tables,table).transitions,action).assignments) {
+            let target: Bytes = Ast.text(program,&at(at(at(program.tables,table).transitions,action).assignments,j).field,at(at(at(program.tables,table).transitions,action).assignments,j).field.length);
+            if equal(&target,&field) { assign = j; break; } else {}
+        }
+        if assign >= 0 {
+            match at(program.tables,table).owner {
+                Option.Some(owner) => {
+                    if equal(&field,&Ast.text(program,&owner,owner.length)) { return err[Seq[Int],Failure](Failure.InvalidSource); } else {}
+                },
+                Option.None => {}
+            }
+            let value: Value = Value.Scalar(0);
+            match expression(program,&at(at(at(program.tables,table).transitions,action).assignments,assign).value,&env) {
+                Result.Ok(v) => { value = v; }, Result.Err(e) => { return err[Seq[Int],Failure](e); }
+            }
+            let encoded: Int = 0;
+            let ty: Bytes = Ast.text(program,&at(at(program.tables,table).fields,i).ty,at(at(program.tables,table).fields,i).ty.length);
+            match encode(program,&ty,&value) { Result.Ok(v) => { encoded = v; }, Result.Err(e) => { return err[Seq[Int],Failure](e); } }
+            set_at[Int](&mut next,i,encoded);
+        } else {}
+    }
+    match row_env(program,table,&next) {
+        Result.Ok(_) => { return ok[Seq[Int],Failure](next); },
+        Result.Err(e) => { return err[Seq[Int],Failure](e); }
+    }
+}
+fn commits(delivery: &Delivery) -> Bool {
+    match delivery {
+        Delivery.Normal => { return true; },
+        Delivery.LoseResponseAfterCommit => { return true; },
+        Delivery.AbortBeforeCommit => { return false; },
+        Delivery.UnknownCommit(value) => { return value; }
+    }
+}
+fn observe(delivery: &Delivery, committed: Bool, success: Outcome) -> Observation {
+    match delivery {
+        Delivery.Normal => { return Observation { committed: committed, response: some[Outcome](success) }; },
+        Delivery.AbortBeforeCommit => { return Observation { committed: committed, response: none[Outcome]() }; },
+        Delivery.LoseResponseAfterCommit => { return Observation { committed: committed, response: none[Outcome]() }; },
+        Delivery.UnknownCommit(b) => { return Observation { committed: committed, response: some[Outcome](Outcome.CommitUnknown) }; }
+    }
+}
+pub fn create(program: &Ast.Program, state: &mut Durable, table_name: &Bytes, id: Int, row: &Seq[Int], principal: Option[Int], delivery: Delivery) -> Result[Observation,Failure] {
+    let table: Int = table_index(program,table_name);
+    if table < 0 { return err[Observation,Failure](Failure.InvalidSource); } else {}
+    if id < 0 { return err[Observation,Failure](Failure.InvalidValue); } else {}
+    let existing: Int = row_index(state,table_name,id);
+    if existing >= 0 {
+        match authorization(program,table,&at(state.rows,existing).values,&principal) {
+            Result.Ok(n) => {}, Result.Err(e) => { return err[Observation,Failure](e); }
+        }
+        return err[Observation,Failure](Failure.AlreadyExists);
+    } else {}
+    match authorization(program,table,row,&principal) { Result.Ok(n) => {}, Result.Err(e) => { return err[Observation,Failure](e); } }
+    match row_env(program,table,row) { Result.Ok(env) => {}, Result.Err(e) => { return err[Observation,Failure](e); } }
+    let committed: Bool = commits(&delivery);
+    if committed && length(state.rows) >= state.row_capacity { return fail[Result[Observation,Failure]]("abstract row capacity exhausted before commit"); } else {}
+    let response: Seq[Int] = copy_ints(row);
+    let stored: Row = Row { table: copy_bytes(table_name), id: id, values: copy_ints(row) };
+    if committed { append_to[Row](&mut state.rows,stored); } else {}
+    return ok[Observation,Failure](observe(&delivery,committed,Outcome.Created(response)));
+}
+pub fn transition(program: &Ast.Program, state: &mut Durable, identity: &Identity, key: Option[Bytes], principal: Option[Int], delivery: Delivery) -> Observation {
+    if identity.id < 0 { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(Failure.InvalidValue)) }; } else {}
+    let table: Int = table_index(program,&identity.table);
+    if table < 0 { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(Failure.InvalidSource)) }; } else {}
+    let action: Int = action_index(program,table,&identity.transition);
+    if action < 0 { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(Failure.InvalidSource)) }; } else {}
+    let has_key: Bool = false;
+    let key_value: Bytes = bytes(0);
+    match key {
+        Option.Some(k) => { has_key = true; key_value = k; },
+        Option.None => {}
+    }
+    if at(at(program.tables,table).transitions,action).keyed != has_key { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(Failure.InvalidSource)) }; } else {}
+    let current: Int = row_index(state,&identity.table,identity.id);
+    let owned: Bool = false;
+    match at(program.tables,table).owner { Option.Some(v) => { owned = true; }, Option.None => {} }
+    if owned {
+        if current < 0 { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(Failure.Missing)) }; } else {}
+        match row_env(program,table,&at(state.rows,current).values) {
+            Result.Ok(env) => {}, Result.Err(e) => { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(e)) }; }
+        }
+        match authorization(program,table,&at(state.rows,current).values,&principal) {
+            Result.Ok(n) => {}, Result.Err(e) => { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(e)) }; }
+        }
+    } else {}
+    if has_key {
+            let receipt: Int = ledger_index(state,&key_value);
+            if receipt >= 0 {
+                if !identity_equal(identity,&at(state.ledger,receipt).identity) {
+                    return Observation { committed: false, response: some[Outcome](Outcome.Rejected(Failure.KeyConflict)) };
+                } else {}
+                let committed: Bool = commits(&delivery);
+                return observe(&delivery,committed,Outcome.Replay(copy_ints(&at(state.ledger,receipt).response)));
+            } else {}
+    } else {}
+    if current < 0 { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(Failure.Missing)) }; } else {}
+    let next: Seq[Int] = seq[Int](length(at(state.rows,current).values));
+    match apply(program,table,action,&at(state.rows,current).values,&identity.arguments) {
+        Result.Ok(value) => { next = value; },
+        Result.Err(e) => { return Observation { committed: false, response: some[Outcome](Outcome.Rejected(e)) }; }
+    }
+    let committed: Bool = commits(&delivery);
+    if committed && has_key && length(state.ledger) >= state.ledger_capacity {
+        return fail[Observation]("abstract ledger capacity exhausted before commit");
+    } else {}
+    if committed {
+        // Allocate both future durable values before publishing either one.
+        // Checked capacity/exhaustion cannot leave a row update without its key.
+        let stored_row: Row = Row { table: copy_bytes(&identity.table), id: identity.id, values: copy_ints(&next) };
+        let receipt: Option[Entry] = none[Entry]();
+        if has_key {
+            receipt = some[Entry](Entry { key: key_value, identity: copy_identity(identity), response: copy_ints(&next) });
+        } else {}
+        set_at[Row](&mut state.rows,current,stored_row);
+        match receipt {
+            Option.Some(entry) => { append_to[Entry](&mut state.ledger,entry); },
+            Option.None => {}
+        }
+    } else {}
+    if has_key { return observe(&delivery,committed,Outcome.Fresh(next)); } else { return observe(&delivery,committed,Outcome.Applied(next)); }
+}

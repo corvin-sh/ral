@@ -1,0 +1,6 @@
+type Key = Int[0, 5];
+type Item = Int[0, 5];
+type Index = Map[Key, Item, 3];
+record Row { key: Key; left: Item; right: Item; }
+type Rows = Seq[Row, 1];
+fn Unsafe(left: Index, right: Index) -> Rows { join[Rows](left, right) }

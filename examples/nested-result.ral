@@ -1,0 +1,49 @@
+// Finite, nominal Result values survive nested command dispatch and SQLite replay.
+type OrderId = Int[1, 100];
+type UsdCents = Int[0, 1000];
+enum Failure { Missing, Rejected }
+type Outcome = Result[UsdCents, Failure];
+type MaybeOutcome = Option[Outcome];
+record Envelope {
+    order: OrderId;
+    outcome: Outcome;
+    optional: MaybeOutcome;
+}
+variant Command { Pending, Submitted(Envelope) }
+
+fn preserve(command: Command) -> Command {
+    match command {
+        Command.Pending => Command.Pending,
+        Command.Submitted(envelope) => Command.Submitted(Envelope {
+            order: envelope.order,
+            outcome: envelope.outcome,
+            optional: envelope.optional
+        })
+    }
+}
+
+// Exercise call-to-call Result provenance across the native transition path.
+fn preserve_again(command: Command) -> Command {
+    preserve(command)
+}
+
+fn amount(outcome: Outcome) -> UsdCents {
+    match outcome {
+        Outcome.Ok(value) => value,
+        Outcome.Err(reason) => match reason {
+            Failure.Missing => 0,
+            Failure.Rejected => 0
+        }
+    }
+}
+
+table Orders {
+    order: OrderId;
+    command: Command;
+    keyed transition submit(incoming: Command) {
+        set command = preserve_again(incoming);
+    }
+}
+route create_v1 { method: POST; table: Orders; version: 1; format: json; body_limit: 2048; }
+route read_v1 { method: GET; table: Orders; version: 1; format: json; }
+route submit_v1 { method: POST; table: Orders; transition: submit; version: 1; format: json; body_limit: 2048; }

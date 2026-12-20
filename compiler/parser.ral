@@ -1,0 +1,1794 @@
+module Parser;
+import "compiler/ast.ral";
+import "compiler/arena.ral";
+import "compiler/lex.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+import "stdlib/wide.ral";
+
+record State {
+    program: Ast.Program;
+    tokens: Seq[Lex.Token];
+    cursor: Seq[Int];
+    error: Bytes;
+    rows: Seq[Ast.Span];
+    row_start: Seq[Int];
+    shadowed: Seq[Int];
+    capacity: Int;
+}
+fn position(s: &State) -> Int { return at(s.cursor,0); }
+fn kind(s: &State) -> Int { return at(s.tokens,position(s)).kind; }
+fn line(s: &State) -> Int { return at(s.tokens,position(s)).line; }
+fn span(s: &State) -> Ast.Span {
+    let p: Int = position(s);
+    return Ast.Span {start:at(s.tokens,p).start,length:at(s.tokens,p).length,line:at(s.tokens,p).line};
+}
+fn copy_span(v: &Ast.Span) -> Ast.Span {
+    return Ast.Span {start:v.start,length:v.length,line:v.line};
+}
+fn empty_span() -> Ast.Span { return Ast.Span {start:0,length:0,line:0}; }
+fn advance(s: &mut State) -> Int {
+    let p: Int = position(s);
+    if p + 1 < length(s.tokens) { set_at[Int](&mut s.cursor,0,p + 1); } else { }
+    return p;
+}
+fn bad(s: &State) -> Bool { return length(s.error) > 0; }
+fn error_at(s: &mut State, source_line: Int, message: &Bytes) -> Int {
+    if length(s.error) == 0 {
+        Buffers.append(&mut s.error,&"line ");
+        let digits: Bytes = Numbers.format_i64(source_line,24);
+        Buffers.append(&mut s.error,&digits);
+        Buffers.append(&mut s.error,&": ");
+        Buffers.append(&mut s.error,message);
+    } else { }
+    return 0;
+}
+fn error(s: &mut State, message: &Bytes) -> Int {
+    let source_line: Int = line(s);
+    return error_at(s,source_line,message);
+}
+fn at_word(s: &State, text: &Bytes) -> Bool {
+    let t: Ast.Span = span(s);
+    return (kind(s) == 1 || kind(s) == 4) &&
+        Buffers.range_equal(&s.program.source,t.start,t.length,text,0,length(text));
+}
+fn has_normalized(s: &State, name: &Ast.Span) -> Bool {
+    return Ast.normalized_index(&s.program,name) >= 0;
+}
+fn join_span(s: &mut State, first: &Ast.Span, separator: &Ast.Span,
+    second: &Ast.Span) -> Ast.Span {
+    let joined: Ast.Span = Ast.Span {
+        start:first.start,length:second.start + second.length - first.start,line:first.line
+    };
+    if !has_normalized(s,first) && (
+        (separator.length == 0 && first.start + first.length == second.start) ||
+        (separator.length > 0 && first.start + first.length == separator.start &&
+            separator.start + separator.length == second.start)) {
+        return joined;
+    } else { }
+    let left: Bytes = Ast.text(&s.program,first,first.length);
+    let delimiter: Bytes = Ast.text(&s.program,separator,separator.length);
+    let right: Bytes = Ast.text(&s.program,second,second.length);
+    let canonical: Bytes = bytes(length(left) + length(delimiter) + length(right));
+    Buffers.append(&mut canonical,&left);
+    Buffers.append(&mut canonical,&delimiter);
+    Buffers.append(&mut canonical,&right);
+    append_to[Ast.NormalizedName](&mut s.program.normalized,Ast.NormalizedName {
+        name:copy_span(&joined),value:canonical
+    });
+    return joined;
+}
+fn next_word(s: &State, text: &Bytes) -> Bool {
+    let p: Int = position(s) + 1;
+    if p >= length(s.tokens) { return false; } else { }
+    return (at(s.tokens,p).kind == 1 || at(s.tokens,p).kind == 4) &&
+        Buffers.range_equal(&s.program.source,at(s.tokens,p).start,at(s.tokens,p).length,text,0,length(text));
+}
+fn take(s: &mut State, text: &Bytes) -> Bool {
+    if at_word(s,text) { advance(s); return true; } else { return false; }
+}
+fn expect(s: &mut State, text: &Bytes) -> Int {
+    if take(s,text) { return 0; } else { }
+    let message: Bytes = bytes(512);
+    Buffers.append(&mut message,&"expected '");
+    Buffers.append(&mut message,text);
+    Buffers.append(&mut message,&"', found ");
+    if kind(s) == 5 {
+        Buffers.append(&mut message,&"end of source");
+    } else if kind(s) == 3 {
+        Buffers.append(&mut message,&"a quoted literal");
+    } else {
+        Buffers.append(&mut message,&"'");
+        let current: Ast.Span = span(s);
+        if current.length <= 256 {
+            Buffers.append_range(&mut message,&s.program.source,current.start,current.length);
+        } else {
+            Buffers.append(&mut message,&"oversized token");
+        }
+        Buffers.append(&mut message,&"'");
+    }
+    return error(s,&message);
+}
+fn reserved(s: &State) -> Bool {
+    return at_word(s,&"type") || at_word(s,&"enum") || at_word(s,&"fn") || at_word(s,&"table") ||
+        at_word(s,&"invariant") || at_word(s,&"transition") || at_word(s,&"keyed") ||
+        at_word(s,&"owned") || at_word(s,&"by") || at_word(s,&"require") ||
+        at_word(s,&"set") || at_word(s,&"if") || at_word(s,&"else") ||
+        at_word(s,&"match") || at_word(s,&"true") || at_word(s,&"false") ||
+        at_word(s,&"row") || at_word(s,&"Int") || at_word(s,&"Bool") ||
+        at_word(s,&"Option") || at_word(s,&"Result") || at_word(s,&"coordinator") ||
+        at_word(s,&"fenced") || at_word(s,&"stream") || at_word(s,&"collection") ||
+        at_word(s,&"Seq") || at_word(s,&"Set") || at_word(s,&"Map") ||
+        at_word(s,&"transaction") || at_word(s,&"record") || at_word(s,&"variant") ||
+        at_word(s,&"ensure") || at_word(s,&"BigInt") || at_word(s,&"Decimal") ||
+        at_word(s,&"Text") || at_word(s,&"Bytes") || at_word(s,&"Secret") || at_word(s,&"crypto");
+}
+fn identifier(s: &mut State) -> Ast.Span {
+    if kind(s) != 1 || reserved(s) { error(s,&"expected a non-keyword identifier"); return empty_span(); } else { }
+    let out: Ast.Span = span(s);
+    advance(s);
+    return out;
+}
+fn type_name(s: &mut State) -> Ast.Span {
+    if at_word(s,&"Bool") { let out: Ast.Span = span(s); advance(s); return out; } else { }
+    return identifier(s);
+}
+fn quoted(s: &mut State) -> Ast.Span {
+    if kind(s) != 3 { error(s,&"expected a quoted literal"); return empty_span(); } else { }
+    let out: Ast.Span = span(s);
+    advance(s);
+    return out;
+}
+fn integer(s: &mut State, negative: Bool) -> Int {
+    if kind(s) != 2 { error(s,&"expected a decimal integer"); return 0; } else { }
+    let t: Ast.Span = span(s);
+    advance(s);
+    let value: Int = 0;
+    let limit: Int = 0 - 9223372036854775807;
+    if negative { limit = limit - 1; } else { }
+    for i in 0..t.length {
+        let digit: Int = get(s.program.source,t.start + i) - 48;
+        if value < limit / 10 || (value == limit / 10 && digit > 0 - (limit % 10)) {
+            error_at(s,t.line,&"integer literal is outside signed i64 range");
+            return 0;
+        } else { }
+        value = value * 10 - digit;
+    }
+    if negative { return value; } else { return 0 - value; }
+}
+fn endpoint(s: &mut State) -> Int {
+    let negative: Bool = take(s,&"-");
+    return integer(s,negative);
+}
+fn field(s: &mut State) -> Ast.Field {
+    let current: Int = line(s);
+    let name: Ast.Span = identifier(s);
+    expect(s,&":");
+    let ty: Ast.Span = type_name(s);
+    return Ast.Field {name:name,ty:ty,line:current};
+}
+fn parameters(s: &mut State) -> Seq[Ast.Field] {
+    let result: Seq[Ast.Field] = seq[Ast.Field](s.capacity);
+    expect(s,&"(");
+    if take(s,&")") { return result; } else { }
+    loop s.capacity + 1 {
+        if bad(s) { break; } else { }
+        append_to[Ast.Field](&mut result,field(s));
+        if take(s,&")") { break; } else { }
+        expect(s,&",");
+        if take(s,&")") { break; } else { }
+    }
+    return result;
+}
+fn names(s: &mut State) -> Seq[Ast.Span] {
+    let result: Seq[Ast.Span] = seq[Ast.Span](s.capacity);
+    expect(s,&"(");
+    append_to[Ast.Span](&mut result,identifier(s));
+    loop s.capacity + 1 {
+        if !take(s,&",") || bad(s) { break; } else { }
+        append_to[Ast.Span](&mut result,identifier(s));
+    }
+    expect(s,&")");
+    return result;
+}
+fn query_column(s: &mut State) -> Ast.Span {
+    let out: Ast.Span = identifier(s);
+    if at_word(s,&".") {
+        let separator: Ast.Span = span(s);
+        advance(s);
+        let member: Ast.Span = identifier(s);
+        return join_span(s,&out,&separator,&member);
+    } else { }
+    return out;
+}
+fn query_columns(s: &mut State) -> Seq[Ast.Span] {
+    let result: Seq[Ast.Span] = seq[Ast.Span](s.capacity);
+    expect(s,&"(");
+    append_to[Ast.Span](&mut result,query_column(s));
+    loop s.capacity + 1 {
+        if !take(s,&",") || bad(s) { break; } else { }
+        append_to[Ast.Span](&mut result,query_column(s));
+    }
+    expect(s,&")");
+    return result;
+}
+fn named(s: &mut State, previous_line: Int) -> Ast.NamedExpr {
+    let name: Ast.Span = identifier(s);
+    expect(s,&":");
+    let value: Ast.ExprId = expression(s,0);
+    expect(s,&";");
+    return Ast.NamedExpr {name:name,expr:value,line:previous_line};
+}
+fn collection_kind(s: &mut State) -> Int {
+    if take(s,&"Seq") { return 1; } else { }
+    if take(s,&"Set") { return 2; } else { }
+    if take(s,&"Map") { return 3; } else { }
+    error(s,&"expected Seq, Set or Map");
+    return 0;
+}
+fn collection_shape(s: &mut State) -> Ast.CollectionShape {
+    let kind_value: Int = collection_kind(s);
+    expect(s,&"[");
+    let key: Ast.Span = type_name(s);
+    let value: Option[Ast.Span] = none[Ast.Span]();
+    if kind_value == 3 { expect(s,&","); value = some[Ast.Span](type_name(s)); } else { }
+    expect(s,&",");
+    let capacity: Int = endpoint(s);
+    expect(s,&"]");
+    if capacity < 0 { error(s,&"invalid collection capacity"); } else { }
+    return Ast.CollectionShape {kind:kind_value,key:key,value:value,capacity:capacity};
+}
+fn collection_op(s: &State) -> Int {
+    if at_word(s,&"add") { return 1; } else { }
+    if at_word(s,&"remove") { return 2; } else { }
+    if at_word(s,&"find") { return 3; } else { }
+    if at_word(s,&"filter") { return 4; } else { }
+    if at_word(s,&"sort_asc") { return 5; } else { }
+    if at_word(s,&"sort_desc") { return 6; } else { }
+    if at_word(s,&"group") { return 7; } else { }
+    if at_word(s,&"join") { return 8; } else { }
+    if at_word(s,&"fold") { return 9; } else { }
+    return 0;
+}
+fn collection_call(s: &State) -> Int {
+    if kind(s) != 1 { return 0; } else { }
+    let op: Int = collection_op(s);
+    if op == 0 { return 0; } else { }
+    if next_word(s,&"[") { return op; } else { }
+    if next_word(s,&"(") {
+        for i in 0..length(s.shadowed) {
+            if at(s.shadowed,i) == op { return 0; } else { }
+        }
+        return op;
+    } else { }
+    return 0;
+}
+fn scan_shadowed(s: &mut State) -> Int {
+    for i in 0..length(s.tokens) - 1 {
+        if at(s.tokens,i).kind == 1 &&
+            Buffers.range_equal(&s.program.source,at(s.tokens,i).start,at(s.tokens,i).length,&"fn",0,2) {
+            let p: Int = position(s);
+            set_at[Int](&mut s.cursor,0,i + 1);
+            let op: Int = collection_op(s);
+            set_at[Int](&mut s.cursor,0,p);
+            if op > 0 {
+                let found: Bool = false;
+                for j in 0..length(s.shadowed) {
+                    if at(s.shadowed,j) == op { found = true; } else { }
+                }
+                if !found { append_to[Int](&mut s.shadowed,op); } else { }
+            } else { }
+        } else { }
+    }
+    return 0;
+}
+
+pub fn parse(source: Bytes) -> Result[Ast.Program,Bytes] {
+    let maximum: Int = length(source) + 1;
+    let scanned: Result[Seq[Lex.Token],Bytes] = Lex.scan(&source,maximum);
+    match scanned {
+        Result.Err(message) => { return err[Ast.Program,Bytes](message); },
+        Result.Ok(tokens) => {
+            let cursor: Seq[Int] = seq[Int](1);
+            append_to[Int](&mut cursor,0);
+            let row_start: Seq[Int] = seq[Int](1);
+            append_to[Int](&mut row_start,0);
+            let s: State = State {program:Arena.new_program(source,length(tokens)),tokens:tokens,
+                cursor:cursor,error:bytes(512),rows:seq[Ast.Span](maximum),row_start:row_start,
+                shadowed:seq[Int](9),capacity:maximum};
+            scan_shadowed(&mut s);
+            program(&mut s);
+            if bad(&s) { return err[Ast.Program,Bytes](s.error); } else { }
+            return ok[Ast.Program,Bytes](s.program);
+        }
+    }
+}
+
+fn program(s: &mut State) -> Int {
+    loop s.capacity + 1 {
+        if kind(s) == 5 || bad(s) { break; } else { }
+        let begin: Int = line(s);
+        if take(s,&"type") || take(s,&"enum") || take(s,&"record") || take(s,&"variant") {
+            type_declaration(s,begin);
+        } else if take(s,&"fn") {
+            function_declaration(s,begin);
+        } else if take(s,&"crypto") {
+            crypto_declaration(s,begin);
+        } else if take(s,&"stream") {
+            stream_declaration(s,begin);
+        } else if take(s,&"collection") {
+            collection_declaration(s,begin);
+        } else if take(s,&"table") {
+            table_declaration(s,begin);
+        } else if take(s,&"query") {
+            query_declaration(s,begin);
+        } else if take(s,&"route") {
+            route_declaration(s,begin);
+        } else if take(s,&"transaction") {
+            multi_declaration(s,begin,false);
+        } else if take(s,&"keyed") {
+            if take(s,&"transaction") { multi_declaration(s,begin,true); } else { error(s,&"expected transaction"); }
+        } else if take(s,&"evolve") {
+            evolution_declaration(s,begin);
+        } else if take(s,&"retention") {
+            retention_declaration(s,begin);
+        } else if take(s,&"queue") {
+            queue_declaration(s,begin);
+        } else if take(s,&"job") {
+            job_declaration(s,begin);
+        } else if take(s,&"client") {
+            client_declaration(s,begin);
+        } else if take(s,&"object_store") {
+            store_declaration(s,begin);
+        } else if take(s,&"coordinator") {
+            coordinator_declaration(s,begin);
+        } else {
+            error(s,&"expected a type, enum, fn, table, route, transaction or resource declaration");
+        }
+    }
+    return 0;
+}
+fn type_declaration(s: &mut State, begin: Int) -> Int {
+    let declaration: Int = 0;
+    let prior: Int = position(s) - 1;
+    let prior_span: Ast.Span = Ast.Span {start:at(s.tokens,prior).start,length:at(s.tokens,prior).length,line:begin};
+    if Buffers.range_equal(&s.program.source,prior_span.start,prior_span.length,&"enum",0,4) { declaration = 2; } else { }
+    if Buffers.range_equal(&s.program.source,prior_span.start,prior_span.length,&"record",0,6) { declaration = 3; } else { }
+    if Buffers.range_equal(&s.program.source,prior_span.start,prior_span.length,&"variant",0,7) { declaration = 4; } else { }
+    let name: Ast.Span = identifier(s);
+    if declaration == 2 {
+        expect(s,&"{");
+        let cases: Seq[Ast.Span] = seq[Ast.Span](s.capacity);
+        if !take(s,&"}") {
+            loop s.capacity + 1 {
+                if bad(s) { break; } else { }
+                append_to[Ast.Span](&mut cases,identifier(s));
+                if take(s,&"}") { break; } else { }
+                expect(s,&",");
+                if take(s,&"}") { break; } else { }
+            }
+        } else { }
+        append_to[Ast.TypeDecl](&mut s.program.types,Ast.TypeDecl {name:name,shape:Ast.TypeShape.Enum(cases),line:begin});
+        return 0;
+    } else { }
+    if declaration == 3 {
+        expect(s,&"{");
+        let fields: Seq[Ast.Field] = seq[Ast.Field](s.capacity);
+        let invariants: Seq[Ast.NamedExpr] = seq[Ast.NamedExpr](s.capacity);
+        loop s.capacity + 1 {
+            if bad(s) || take(s,&"}") { break; } else { }
+            let current: Int = line(s);
+            if take(s,&"invariant") {
+                append_to[Ast.NamedExpr](&mut invariants,named(s,current));
+            } else {
+                if length(invariants) > 0 { error(s,&"fields must precede record invariants"); break; } else { }
+                append_to[Ast.Field](&mut fields,field(s));
+                expect(s,&";");
+            }
+        }
+        let shape: Ast.RecordShape = Ast.RecordShape {fields:fields,invariants:invariants};
+        append_to[Ast.TypeDecl](&mut s.program.types,Ast.TypeDecl {name:name,shape:Ast.TypeShape.Record(shape),line:begin});
+        return 0;
+    } else { }
+    if declaration == 4 {
+        expect(s,&"{");
+        let cases: Seq[Ast.VariantCase] = seq[Ast.VariantCase](s.capacity);
+        if !take(s,&"}") {
+            loop s.capacity + 1 {
+                if bad(s) { break; } else { }
+                let current: Int = line(s);
+                let case_name: Ast.Span = identifier(s);
+                let payload: Option[Ast.Span] = none[Ast.Span]();
+                if take(s,&"(") {
+                    payload = some[Ast.Span](type_name(s));
+                    expect(s,&")");
+                } else { }
+                append_to[Ast.VariantCase](&mut cases,Ast.VariantCase {name:case_name,payload:payload,line:current});
+                if take(s,&"}") { break; } else { }
+                expect(s,&",");
+                if take(s,&"}") { break; } else { }
+            }
+        } else { }
+        append_to[Ast.TypeDecl](&mut s.program.types,Ast.TypeDecl {name:name,shape:Ast.TypeShape.Variant(cases),line:begin});
+        return 0;
+    } else { }
+    expect(s,&"=");
+    let shape: Ast.TypeShape = Ast.TypeShape.BigInt(0);
+    if take(s,&"Int") {
+        expect(s,&"[");
+        let low: Int = endpoint(s); expect(s,&","); let high: Int = endpoint(s); expect(s,&"]");
+        shape = Ast.TypeShape.Range(Ast.RangeShape {min:low,max:high});
+    } else if take(s,&"Decimal") {
+        expect(s,&"[");
+        let scale: Int = integer(s,false);
+        if scale > 255 { error(s,&"invalid decimal scale"); } else { }
+        expect(s,&",");
+        let low: Int = endpoint(s); expect(s,&","); let high: Int = endpoint(s); expect(s,&"]");
+        shape = Ast.TypeShape.Decimal(Ast.DecimalShape {scale:scale,min:low,max:high});
+    } else if take(s,&"BigInt") {
+        expect(s,&"["); let bits: Int = integer(s,false); expect(s,&"]");
+        shape = Ast.TypeShape.BigInt(bits);
+    } else if at_word(s,&"Text") || at_word(s,&"Bytes") || at_word(s,&"Secret") {
+        let is_text: Bool = take(s,&"Text");
+        let is_bytes: Bool = false;
+        if !is_text { is_bytes = take(s,&"Bytes"); } else { }
+        if !is_text && !is_bytes { expect(s,&"Secret"); } else { }
+        expect(s,&"["); let max_bytes: Int = integer(s,false); expect(s,&"]");
+        if is_text { shape = Ast.TypeShape.Text(Ast.BoundedShape {max_bytes:max_bytes}); }
+        else if is_bytes { shape = Ast.TypeShape.Bytes(Ast.BoundedShape {max_bytes:max_bytes}); }
+        else { shape = Ast.TypeShape.Secret(Ast.BoundedShape {max_bytes:max_bytes}); }
+    } else if at_word(s,&"Seq") || at_word(s,&"Set") || at_word(s,&"Map") {
+        shape = Ast.TypeShape.Collection(collection_shape(s));
+    } else if take(s,&"Option") {
+        expect(s,&"["); let contained: Ast.Span = type_name(s); expect(s,&"]");
+        shape = Ast.TypeShape.Option(contained);
+    } else if take(s,&"Result") {
+        expect(s,&"["); let good_type: Ast.Span = type_name(s); expect(s,&",");
+        let bad_type: Ast.Span = type_name(s); expect(s,&"]");
+        shape = Ast.TypeShape.Result(Ast.ResultShape {ok_type:good_type,err_type:bad_type});
+    } else {
+        error(s,&"expected Int, BigInt, Decimal, Text, Bytes, Secret, Option or Result");
+    }
+    expect(s,&";");
+    append_to[Ast.TypeDecl](&mut s.program.types,Ast.TypeDecl {name:name,shape:shape,line:begin});
+    return 0;
+}
+fn function_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    let params: Seq[Ast.Field] = parameters(s);
+    expect(s,&"->"); let result: Ast.Span = type_name(s); expect(s,&"{");
+    let requires: Seq[Ast.NamedExpr] = seq[Ast.NamedExpr](s.capacity);
+    let ensures: Seq[Ast.NamedExpr] = seq[Ast.NamedExpr](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || !(at_word(s,&"require") || at_word(s,&"ensure")) { break; } else { }
+        let current: Int = line(s);
+        if take(s,&"require") {
+            if length(ensures) > 0 { error(s,&"requires must precede ensures"); break; } else { }
+            append_to[Ast.NamedExpr](&mut requires,named(s,current));
+        } else {
+            expect(s,&"ensure");
+            append_to[Ast.NamedExpr](&mut ensures,named(s,current));
+        }
+    }
+    let body: Ast.ExprId = expression(s,0);
+    expect(s,&"}");
+    append_to[Ast.Function](&mut s.program.functions,Ast.Function {
+        name:name,params:params,result:result,requires:requires,ensures:ensures,body:body,line:begin
+    });
+    return 0;
+}
+fn stream_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&"["); let capacity: Int = endpoint(s); expect(s,&"]");
+    let steps: Seq[Ast.StreamStep] = seq[Ast.StreamStep](s.capacity);
+    if take(s,&"{") {
+        loop s.capacity + 1 {
+            if bad(s) || take(s,&"}") { break; } else { }
+            let current: Int = line(s);
+            let action: Int = 0;
+            if take(s,&"borrow") { expect(s,&"transfer"); expect(s,&"as"); expect(s,&"view"); action = 1; }
+            else if take(s,&"release") { expect(s,&"view"); action = 2; }
+            else if take(s,&"move") { expect(s,&"transfer"); expect(s,&"to"); expect(s,&"worker"); action = 3; }
+            else if take(s,&"finish") { expect(s,&"worker"); action = 4; }
+            else if take(s,&"cancel") { expect(s,&"worker"); action = 5; }
+            else if take(s,&"close") { expect(s,&"transfer"); action = 6; }
+            else { error(s,&"expected borrow/release/move/finish/cancel/close in stream scope"); }
+            expect(s,&";");
+            append_to[Ast.StreamStep](&mut steps,Ast.StreamStep {kind:action,line:current});
+        }
+    } else {
+        expect(s,&";");
+        append_to[Ast.StreamStep](&mut steps,Ast.StreamStep {kind:3,line:begin});
+        append_to[Ast.StreamStep](&mut steps,Ast.StreamStep {kind:4,line:begin});
+    }
+    if capacity < 1 || capacity > 65536 { error(s,&"stream buffer capacity must be 1..65536 bytes"); } else { }
+    append_to[Ast.StreamDecl](&mut s.program.streams,Ast.StreamDecl {name:name,capacity:capacity,steps:steps,line:begin});
+    return 0;
+}
+fn collection_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&":");
+    let shape: Ast.CollectionShape = collection_shape(s);
+    expect(s,&"=");
+    let op: Int = collection_op(s);
+    if take(s,&"sort") {
+        expect(s,&"(");
+        let order: Ast.Span = identifier(s);
+        if Buffers.range_equal(&s.program.source,order.start,order.length,&"asc",0,3) { op = 5; }
+        else if Buffers.range_equal(&s.program.source,order.start,order.length,&"desc",0,4) { op = 6; }
+        else { error(s,&"sort requires explicit asc or desc order"); }
+        expect(s,&")");
+    } else if op != 0 && op != 5 && op != 6 {
+        advance(s);
+    } else {
+        error(s,&"unknown closed collection operation");
+    }
+    let args: Seq[Int] = seq[Int](s.capacity);
+    if op != 5 && op != 6 && take(s,&"(") {
+        if !take(s,&")") {
+            loop s.capacity + 1 {
+                if bad(s) { break; } else { }
+                append_to[Int](&mut args,endpoint(s));
+                if take(s,&")") { break; } else { }
+                expect(s,&",");
+            }
+        } else { }
+    } else { }
+    expect(s,&";");
+    if shape.capacity < 1 || shape.capacity > 4096 { error(s,&"collection capacity must be 1..4096 elements"); } else { }
+    append_to[Ast.CollectionDecl](&mut s.program.collections,Ast.CollectionDecl {
+        name:name,kind:shape.kind,key:copy_span(&shape.key),capacity:shape.capacity,
+        value:shape.value,op:op,args:args,line:begin
+    });
+    return 0;
+}
+fn coordinator_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    let roles: Seq[Int] = seq[Int](s.capacity);
+    expect(s,&"{");
+    loop s.capacity + 1 {
+        if !take(s,&"permit") || bad(s) { break; } else { }
+        expect(s,&"role"); append_to[Int](&mut roles,integer(s,false)); expect(s,&";");
+    }
+    expect(s,&"}");
+    append_to[Ast.Coordinator](&mut s.program.coordinators,Ast.Coordinator {name:name,allowed_roles:roles,line:begin});
+    return 0;
+}
+fn store_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&"(");
+    let max_bytes: Int = endpoint(s); expect(s,&",");
+    let quota_bytes: Int = endpoint(s); expect(s,&")"); expect(s,&"{");
+    let reads: Seq[Int] = seq[Int](s.capacity);
+    let writes: Seq[Int] = seq[Int](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        expect(s,&"permit");
+        let read_role: Bool = take(s,&"read");
+        if !read_role { expect(s,&"write"); } else { }
+        expect(s,&"role");
+        let role: Int = endpoint(s); expect(s,&";");
+        if read_role { append_to[Int](&mut reads,role); } else { append_to[Int](&mut writes,role); }
+    }
+    append_to[Ast.ObjectStore](&mut s.program.stores,Ast.ObjectStore {
+        name:name,max_bytes:max_bytes,quota_bytes:quota_bytes,read_roles:reads,write_roles:writes,line:begin
+    });
+    return 0;
+}
+fn crypto_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    let params: Seq[Ast.Field] = parameters(s);
+    expect(s,&"->");
+    let result: Ast.Span = type_name(s);
+    expect(s,&"{");
+    let roles: Seq[Int] = seq[Int](s.capacity);
+    loop s.capacity + 1 {
+        if !take(s,&"permit") || bad(s) { break; } else { }
+        expect(s,&"write"); expect(s,&"role");
+        append_to[Int](&mut roles,integer(s,false)); expect(s,&";");
+    }
+    let body: Ast.CryptoId = crypto_expression(s);
+    expect(s,&"}");
+    append_to[Ast.CryptoDecl](&mut s.program.crypto,Ast.CryptoDecl {
+        name:name,roles:roles,params:params,result:result,body:body,line:begin
+    });
+    return 0;
+}
+
+fn effect_name(s: &mut State) -> Ast.NamePair {
+    let table: Ast.Span = identifier(s);
+    expect(s,&".");
+    let effect: Ast.Span = identifier(s);
+    return Ast.NamePair {first:table,second:effect};
+}
+fn route_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&"{"); expect(s,&"method"); expect(s,&":");
+    let method: Ast.Span = identifier(s); expect(s,&";");
+    expect(s,&"table"); expect(s,&":");
+    let table: Ast.Span = identifier(s); expect(s,&";");
+    let transition: Option[Ast.Span] = none[Ast.Span]();
+    if take(s,&"transition") {
+        expect(s,&":"); transition = some[Ast.Span](identifier(s)); expect(s,&";");
+    } else { }
+    expect(s,&"version"); expect(s,&":");
+    let version: Int = integer(s,false);
+    if version > 4294967295 { error(s,&"version exceeds u32"); } else { }
+    expect(s,&";"); expect(s,&"format"); expect(s,&":");
+    let format: Ast.Span = identifier(s); expect(s,&";");
+    let body_limit: Int = 65536;
+    if take(s,&"body_limit") {
+        expect(s,&":"); body_limit = integer(s,false); expect(s,&";");
+    } else { }
+    let query: Seq[Ast.Field] = seq[Ast.Field](s.capacity);
+    let headers: Seq[Ast.Field] = seq[Ast.Field](s.capacity);
+    let streamed: Bool = false;
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        if take(s,&"query") {
+            append_to[Ast.Field](&mut query,field(s)); expect(s,&";");
+        } else if take(s,&"header") {
+            append_to[Ast.Field](&mut headers,field(s)); expect(s,&";");
+        } else if take(s,&"stream") {
+            expect(s,&";");
+            if streamed { error(s,&"duplicate stream declaration"); } else { streamed = true; }
+        } else { error(s,&"expected query, header, stream or '}'"); }
+    }
+    append_to[Ast.Route](&mut s.program.routes,Ast.Route {
+        name:name,method:method,table:table,transition:transition,version:version,
+        format:format,body_limit:body_limit,query:query,headers:headers,stream:streamed,line:begin
+    });
+    return 0;
+}
+fn queue_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&"{"); expect(s,&"message"); expect(s,&":");
+    let message: Ast.Span = type_name(s); expect(s,&";");
+    expect(s,&"version"); let version: Int = endpoint(s); expect(s,&";");
+    expect(s,&"attempts"); let attempts: Int = endpoint(s); expect(s,&";");
+    expect(s,&"effect"); let effect: Ast.NamePair = effect_name(s); expect(s,&";"); expect(s,&"}");
+    append_to[Ast.Queue](&mut s.program.queues,Ast.Queue {
+        name:name,message:message,version:version,attempts:attempts,
+        table:copy_span(&effect.first),effect:copy_span(&effect.second),line:begin
+    });
+    return 0;
+}
+fn job_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&"{"); expect(s,&"checkpoint"); expect(s,&":");
+    let checkpoint: Ast.Span = type_name(s); expect(s,&";");
+    expect(s,&"attempts"); let attempts: Int = endpoint(s); expect(s,&";");
+    let period: Option[Int] = none[Int]();
+    if take(s,&"period_ms") { period = some[Int](endpoint(s)); expect(s,&";"); } else { }
+    expect(s,&"effect"); let effect: Ast.NamePair = effect_name(s); expect(s,&";");
+    let compensate: Option[Ast.Span] = none[Ast.Span]();
+    if take(s,&"compensate") {
+        let compensation: Ast.NamePair = effect_name(s);
+        if !Buffers.range_equal(&s.program.source,effect.first.start,effect.first.length,
+            &s.program.source,compensation.first.start,compensation.first.length) {
+            error(s,&"compensation must target the same table as effect");
+        } else { }
+        compensate = some[Ast.Span](copy_span(&compensation.second));
+        expect(s,&";");
+    } else { }
+    expect(s,&"}");
+    append_to[Ast.Job](&mut s.program.jobs,Ast.Job {
+        name:name,checkpoint:checkpoint,attempts:attempts,period_ms:period,
+        table:copy_span(&effect.first),effect:copy_span(&effect.second),
+        compensate:compensate,line:begin
+    });
+    return 0;
+}
+fn retention_declaration(s: &mut State, begin: Int) -> Int {
+    let table: Ast.Span = identifier(s);
+    expect(s,&"{"); expect(s,&"expires"); let expires: Ast.Span = identifier(s);
+    expect(s,&";"); expect(s,&"hold"); let hold: Ast.Span = identifier(s);
+    expect(s,&";"); expect(s,&"}");
+    append_to[Ast.Retention](&mut s.program.retentions,Ast.Retention {
+        table:table,expires:expires,hold:hold,line:begin
+    });
+    return 0;
+}
+fn path(s: &mut State) -> Ast.Span {
+    let root: Ast.Span = span(s);
+    expect(s,&"/");
+    let current: Ast.Span = copy_span(&root);
+    if !at_word(s,&";") {
+        let component: Ast.Span = identifier(s);
+        current = join_span(s,&current,&empty_span(),&component);
+        loop s.capacity + 1 {
+            if !at_word(s,&"/") || bad(s) { break; } else { }
+            let delimiter: Ast.Span = span(s);
+            advance(s);
+            let next: Ast.Span = identifier(s);
+            current = join_span(s,&current,&delimiter,&next);
+        }
+    } else { }
+    return current;
+}
+fn client_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&"{"); expect(s,&"host"); expect(s,&":");
+    let host_name: Ast.Span = identifier(s);
+    loop s.capacity + 1 {
+        if !at_word(s,&".") || bad(s) { break; } else { }
+        let delimiter: Ast.Span = span(s);
+        advance(s);
+        let component: Ast.Span = identifier(s);
+        host_name = join_span(s,&host_name,&delimiter,&component);
+    }
+    expect(s,&";"); expect(s,&"port"); expect(s,&":");
+    let port: Int = integer(s,false);
+    if port > 65535 { error(s,&"invalid HTTP destination port"); } else { }
+    expect(s,&";");
+    let timeout_ms: Int = 5000;
+    if take(s,&"timeout") {
+        expect(s,&":"); timeout_ms = integer(s,false); expect(s,&";");
+    } else { }
+    expect(s,&"tls"); expect(s,&":");
+    let tls: Bool = false;
+    if take(s,&"true") { tls = true; }
+    else if take(s,&"false") { tls = false; }
+    else { error(s,&"expected true or false"); }
+    expect(s,&";"); expect(s,&"path"); expect(s,&":");
+    let request_path: Ast.Span = path(s); expect(s,&";");
+    expect(s,&"method"); expect(s,&":");
+    let method: Ast.Span = span(s);
+    if !take(s,&"GET") && !take(s,&"POST") { error(s,&"expected GET or POST"); } else { }
+    expect(s,&";");
+    let readiness: Option[Ast.Span] = none[Ast.Span]();
+    if take(s,&"ready") {
+        expect(s,&":"); readiness = some[Ast.Span](path(s)); expect(s,&";");
+    } else { }
+    expect(s,&"request"); expect(s,&"{");
+    let request: Seq[Ast.Field] = seq[Ast.Field](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        append_to[Ast.Field](&mut request,field(s)); expect(s,&";");
+    }
+    expect(s,&"response"); expect(s,&"{");
+    let response: Seq[Ast.Field] = seq[Ast.Field](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        append_to[Ast.Field](&mut response,field(s)); expect(s,&";");
+    }
+    let roles: Seq[Int] = seq[Int](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || !take(s,&"permit") { break; } else { }
+        expect(s,&"role"); append_to[Int](&mut roles,integer(s,false)); expect(s,&";");
+    }
+    expect(s,&"}");
+    append_to[Ast.HttpClient](&mut s.program.clients,Ast.HttpClient {
+        name:name,host:host_name,port:port,timeout_ms:timeout_ms,tls:tls,
+        path:request_path,method:method,readiness_path:readiness,
+        request:request,response:response,allowed_roles:roles,line:begin
+    });
+    return 0;
+}
+fn query_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&"on"); let table: Ast.Span = identifier(s); expect(s,&"{");
+    let join: Option[Ast.Span] = none[Ast.Span]();
+    let filters: Seq[Ast.Span] = seq[Ast.Span](s.capacity);
+    let project: Seq[Ast.Span] = seq[Ast.Span](s.capacity);
+    let order: Seq[Ast.Span] = seq[Ast.Span](s.capacity);
+    let limit: Int = 0;
+    let cardinality: Int = 0;
+    let seen_cardinality: Bool = false;
+    let aggregate: Option[Ast.QueryAggregate] = none[Ast.QueryAggregate]();
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        if take(s,&"join") {
+            if has_span(&join) { error(s,&"expected one join"); } else { }
+            join = some[Ast.Span](identifier(s));
+            expect(s,&";");
+        } else if take(s,&"filter") {
+            append_to[Ast.Span](&mut filters,query_column(s)); expect(s,&";");
+        } else if take(s,&"project") {
+            if length(project) > 0 { error(s,&"expected one projection"); } else { }
+            let columns: Seq[Ast.Span] = query_columns(s);
+            for i in 0..length(columns) { append_to[Ast.Span](&mut project,copy_span(&at(columns,i))); }
+            expect(s,&";");
+        } else if take(s,&"order") {
+            if length(order) > 0 { error(s,&"expected one ordering"); } else { }
+            let columns: Seq[Ast.Span] = query_columns(s);
+            for i in 0..length(columns) { append_to[Ast.Span](&mut order,copy_span(&at(columns,i))); }
+            expect(s,&";");
+        } else if take(s,&"limit") {
+            if limit != 0 { error(s,&"expected one limit"); } else { }
+            limit = endpoint(s); if limit < 0 { error(s,&"expected positive bounded query limit"); } else { }
+            expect(s,&";");
+        } else if take(s,&"cardinality") {
+            if seen_cardinality { error(s,&"expected one cardinality"); } else { }
+            seen_cardinality = true;
+            if take(s,&"many") { cardinality = 1; }
+            else if take(s,&"optional") { cardinality = 2; }
+            else if take(s,&"one") { cardinality = 3; }
+            else { error(s,&"expected many, optional or one"); }
+            expect(s,&";");
+        } else if take(s,&"aggregate") {
+            if has_aggregate(&aggregate) { error(s,&"expected one aggregate"); } else { }
+            if take(s,&"count") {
+                aggregate = some[Ast.QueryAggregate](Ast.QueryAggregate {count:true,column:none[Ast.Span]()});
+            } else if take(s,&"sum") {
+                aggregate = some[Ast.QueryAggregate](Ast.QueryAggregate {count:false,column:some[Ast.Span](query_column(s))});
+            } else { error(s,&"expected count or sum FIELD"); }
+            expect(s,&";");
+        } else {
+            error(s,&"expected join, filter, project, order, limit, cardinality, aggregate or '}'");
+        }
+    }
+    if length(project) == 0 || length(order) == 0 || limit == 0 || !seen_cardinality {
+        error(s,&"query requires project, order, limit and cardinality");
+    } else { }
+    append_to[Ast.QueryDecl](&mut s.program.queries,Ast.QueryDecl {
+        name:name,table:table,join:join,filters:filters,project:project,order:order,
+        limit:limit,cardinality:cardinality,aggregate:aggregate,line:begin
+    });
+    return 0;
+}
+
+fn policy(s: &mut State, current: Int) -> Ast.AccessRule {
+    let action: Ast.Span = span(s);
+    if !take(s,&"read") && !take(s,&"write") { error(s,&"expected read or write"); } else { }
+    expect(s,&"role");
+    let role: Int = endpoint(s);
+    let attribute: Option[Ast.NameInt] = none[Ast.NameInt]();
+    if take(s,&"when") {
+        let name: Ast.Span = identifier(s);
+        expect(s,&"=");
+        attribute = some[Ast.NameInt](Ast.NameInt {name:name,value:endpoint(s)});
+    } else { }
+    expect(s,&";");
+    return Ast.AccessRule {action:action,role:role,attribute:attribute,line:current};
+}
+fn foreign_key(s: &mut State, current: Int) -> Ast.ForeignKey {
+    let columns: Seq[Ast.Span] = names(s);
+    expect(s,&"references");
+    let target: Ast.Span = identifier(s);
+    let target_fields: Seq[Ast.Span] = names(s);
+    expect(s,&";");
+    return Ast.ForeignKey {fields:columns,target:target,target_fields:target_fields,line:current};
+}
+fn transition_declaration(s: &mut State, begin: Int, keyed: Bool, fence: Option[Ast.Span]) -> Ast.Transition {
+    let name: Ast.Span = identifier(s);
+    let params: Seq[Ast.Field] = parameters(s);
+    expect(s,&"{");
+    let requires: Seq[Ast.NamedExpr] = seq[Ast.NamedExpr](s.capacity);
+    let assignments: Seq[Ast.Assignment] = seq[Ast.Assignment](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        let current: Int = line(s);
+        if take(s,&"require") {
+            if length(assignments) > 0 { error(s,&"require predicates must precede set assignments"); } else { }
+            append_to[Ast.NamedExpr](&mut requires,named(s,current));
+        } else if take(s,&"set") {
+            let field_name: Ast.Span = identifier(s);
+            expect(s,&"=");
+            let value: Ast.ExprId = expression(s,0);
+            expect(s,&";");
+            append_to[Ast.Assignment](&mut assignments,Ast.Assignment {field:field_name,value:value,line:current});
+        } else { error(s,&"expected require, set or '}'"); }
+    }
+    return Ast.Transition {
+        fence:fence,name:name,keyed:keyed,params:params,
+        requires:requires,assignments:assignments,line:begin
+    };
+}
+fn table_declaration(s: &mut State, begin: Int) -> Int {
+    let name: Ast.Span = identifier(s);
+    expect(s,&"{");
+    let fields: Seq[Ast.Field] = seq[Ast.Field](s.capacity);
+    let owner: Option[Ast.Span] = none[Ast.Span]();
+    let tenant: Option[Ast.Span] = none[Ast.Span]();
+    let policies: Seq[Ast.AccessRule] = seq[Ast.AccessRule](s.capacity);
+    let version: Option[Int] = none[Int]();
+    let uniques: Seq[Seq[Ast.Span]] = seq[Seq[Ast.Span]](s.capacity);
+    let indexes: Seq[Seq[Ast.Span]] = seq[Seq[Ast.Span]](s.capacity);
+    let foreign_keys: Seq[Ast.ForeignKey] = seq[Ast.ForeignKey](s.capacity);
+    let audit: Bool = false;
+    let observe: Bool = false;
+    let invariants: Seq[Ast.NamedExpr] = seq[Ast.NamedExpr](s.capacity);
+    let transitions: Seq[Ast.Transition] = seq[Ast.Transition](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        let current: Int = line(s);
+        if take(s,&"audit") {
+            if audit { error(s,&"duplicate audit declaration"); } else { audit = true; }
+            expect(s,&";");
+        } else if take(s,&"observe") {
+            if observe { error(s,&"duplicate observe declaration"); } else { observe = true; }
+            expect(s,&";");
+        } else if take(s,&"owned") {
+            if has_span(&owner) { error(s,&"duplicate ownership declaration"); } else { }
+            expect(s,&"by"); owner = some[Ast.Span](identifier(s)); expect(s,&";");
+        } else if take(s,&"tenant") {
+            if has_span(&tenant) { error(s,&"duplicate tenant declaration"); } else { }
+            expect(s,&"by"); tenant = some[Ast.Span](identifier(s)); expect(s,&";");
+        } else if take(s,&"permit") {
+            append_to[Ast.AccessRule](&mut policies,policy(s,current));
+        } else if take(s,&"version") {
+            if has_int(&version) { error(s,&"duplicate schema version"); } else { }
+            let number: Int = endpoint(s);
+            if number < 0 || number > 2147483647 { error(s,&"SQLite schema version must be 0..2147483647"); } else { }
+            version = some[Int](number);
+            expect(s,&";");
+        } else if take(s,&"unique") {
+            append_to[Seq[Ast.Span]](&mut uniques,names(s)); expect(s,&";");
+        } else if take(s,&"index") {
+            append_to[Seq[Ast.Span]](&mut indexes,names(s)); expect(s,&";");
+        } else if take(s,&"foreign") {
+            append_to[Ast.ForeignKey](&mut foreign_keys,foreign_key(s,current));
+        } else if take(s,&"invariant") {
+            append_to[Ast.NamedExpr](&mut invariants,named(s,current));
+        } else if take(s,&"transition") {
+            append_to[Ast.Transition](&mut transitions,transition_declaration(s,current,false,none[Ast.Span]()));
+        } else if take(s,&"keyed") {
+            expect(s,&"transition");
+            append_to[Ast.Transition](&mut transitions,transition_declaration(s,current,true,none[Ast.Span]()));
+        } else if take(s,&"fenced") {
+            let fence: Ast.Span = identifier(s);
+            let keyed: Bool = take(s,&"keyed");
+            expect(s,&"transition");
+            append_to[Ast.Transition](&mut transitions,transition_declaration(s,current,keyed,some[Ast.Span](fence)));
+        } else {
+            append_to[Ast.Field](&mut fields,field(s));
+            expect(s,&";");
+        }
+    }
+    append_to[Ast.Table](&mut s.program.tables,Ast.Table {
+        name:name,fields:fields,owner:owner,tenant:tenant,policies:policies,
+        version:version,uniques:uniques,indexes:indexes,foreign_keys:foreign_keys,
+        audit:audit,observe:observe,invariants:invariants,transitions:transitions,line:begin
+    });
+    return 0;
+}
+fn multi_declaration(s: &mut State, begin: Int, keyed: Bool) -> Int {
+    let name: Ast.Span = identifier(s);
+    set_at[Int](&mut s.row_start,0,length(s.rows));
+    expect(s,&"(");
+    let rows: Seq[Ast.RowParticipant] = seq[Ast.RowParticipant](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) { break; } else { }
+        let current: Int = line(s);
+        let row: Ast.Span = identifier(s);
+        expect(s,&":");
+        let table: Ast.Span = identifier(s);
+        append_to[Ast.RowParticipant](&mut rows,Ast.RowParticipant {name:copy_span(&row),table:table,line:current});
+        append_to[Ast.Span](&mut s.rows,row);
+        if take(s,&")") { break; } else { }
+        expect(s,&",");
+    }
+    if length(rows) < 2 { error(s,&"transaction requires at least two distinct rows"); } else { }
+    let params: Seq[Ast.Field] = parameters(s);
+    expect(s,&"{");
+    let requires: Seq[Ast.NamedExpr] = seq[Ast.NamedExpr](s.capacity);
+    let preserves: Seq[Ast.NamedExpr] = seq[Ast.NamedExpr](s.capacity);
+    let assignments: Seq[Ast.MultiAssignment] = seq[Ast.MultiAssignment](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        let current: Int = line(s);
+        if take(s,&"require") {
+            if length(assignments) > 0 { error(s,&"require predicates must precede set assignments"); } else { }
+            append_to[Ast.NamedExpr](&mut requires,named(s,current));
+        } else if take(s,&"preserve") {
+            if length(assignments) > 0 { error(s,&"preserve expressions must precede set assignments"); } else { }
+            append_to[Ast.NamedExpr](&mut preserves,named(s,current));
+        } else if take(s,&"set") {
+            let row: Ast.Span = identifier(s); expect(s,&".");
+            let member: Ast.Span = identifier(s); expect(s,&"=");
+            let value: Ast.ExprId = expression(s,0); expect(s,&";");
+            append_to[Ast.MultiAssignment](&mut assignments,Ast.MultiAssignment {
+                row:row,field:member,value:value,line:current
+            });
+        } else { error(s,&"expected require, preserve, set or '}'"); }
+    }
+    // Row names remain in the append-only pool; only this transaction's suffix is visible.
+    set_at[Int](&mut s.row_start,0,length(s.rows));
+    append_to[Ast.MultiTransition](&mut s.program.transactions,Ast.MultiTransition {
+        name:name,keyed:keyed,rows:rows,params:params,requires:requires,
+        preserves:preserves,assignments:assignments,line:begin
+    });
+    return 0;
+}
+fn evolution_declaration(s: &mut State, begin: Int) -> Int {
+    let table: Ast.Span = identifier(s);
+    expect(s,&"{"); expect(s,&"previous"); expect(s,&"{");
+    let previous: Seq[Ast.Field] = seq[Ast.Field](s.capacity);
+    let owner: Option[Ast.Span] = none[Ast.Span]();
+    let tenant: Option[Ast.Span] = none[Ast.Span]();
+    let policies: Seq[Ast.AccessRule] = seq[Ast.AccessRule](s.capacity);
+    let uniques: Seq[Seq[Ast.Span]] = seq[Seq[Ast.Span]](s.capacity);
+    let indexes: Seq[Seq[Ast.Span]] = seq[Seq[Ast.Span]](s.capacity);
+    let foreign: Seq[Ast.ForeignKey] = seq[Ast.ForeignKey](s.capacity);
+    let version: Option[Int] = none[Int]();
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        let current: Int = line(s);
+        if take(s,&"owned") {
+            if has_span(&owner) { error(s,&"duplicate previous ownership declaration"); } else { }
+            expect(s,&"by"); owner = some[Ast.Span](identifier(s)); expect(s,&";");
+        } else if take(s,&"tenant") {
+            if has_span(&tenant) { error(s,&"duplicate previous tenant declaration"); } else { }
+            expect(s,&"by"); tenant = some[Ast.Span](identifier(s)); expect(s,&";");
+        } else if take(s,&"permit") {
+            append_to[Ast.AccessRule](&mut policies,policy(s,current));
+        } else if take(s,&"version") {
+            let n: Int = endpoint(s);
+            if has_int(&version) || n < 0 || n > 2147483647 { error(s,&"invalid or duplicate previous version"); } else { }
+            version = some[Int](n); expect(s,&";");
+        } else if take(s,&"unique") {
+            append_to[Seq[Ast.Span]](&mut uniques,names(s)); expect(s,&";");
+        } else if take(s,&"index") {
+            append_to[Seq[Ast.Span]](&mut indexes,names(s)); expect(s,&";");
+        } else if take(s,&"foreign") {
+            append_to[Ast.ForeignKey](&mut foreign,foreign_key(s,current));
+        } else {
+            append_to[Ast.Field](&mut previous,field(s)); expect(s,&";");
+        }
+    }
+    let mappings: Seq[Ast.MigrationMapping] = seq[Ast.MigrationMapping](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || take(s,&"}") { break; } else { }
+        let current: Int = line(s);
+        let converted: Bool = false;
+        if take(s,&"map") { converted = false; } else { expect(s,&"convert"); converted = true; }
+        let target: Ast.Span = identifier(s);
+        expect(s,&"from");
+        let source: Ast.Span = identifier(s);
+        let cases: Option[Seq[Ast.NamePair]] = none[Seq[Ast.NamePair]]();
+        if converted {
+            expect(s,&"{");
+            let pairs: Seq[Ast.NamePair] = seq[Ast.NamePair](s.capacity);
+            loop s.capacity + 1 {
+                if bad(s) || take(s,&"}") { break; } else { }
+                let before: Ast.Span = identifier(s);
+                expect(s,&"=>"); let after: Ast.Span = identifier(s);
+                append_to[Ast.NamePair](&mut pairs,Ast.NamePair {first:before,second:after});
+                if !at_word(s,&"}") { expect(s,&","); } else { }
+            }
+            cases = some[Seq[Ast.NamePair]](pairs);
+        } else { }
+        expect(s,&";");
+        append_to[Ast.MigrationMapping](&mut mappings,Ast.MigrationMapping {
+            target:target,source:source,cases:cases,line:current
+        });
+    }
+    append_to[Ast.Evolution](&mut s.program.evolutions,Ast.Evolution {
+        table:table,previous:previous,previous_owner:owner,previous_tenant:tenant,
+        previous_policies:policies,previous_uniques:uniques,previous_indexes:indexes,
+        previous_foreign_keys:foreign,previous_version:version,mappings:mappings,line:begin
+    });
+    return 0;
+}
+fn has_span(value: &Option[Ast.Span]) -> Bool {
+    match value {
+        Option.Some(item) => { return true; },
+        Option.None => { return false; }
+    }
+}
+fn has_int(value: &Option[Int]) -> Bool {
+    match value {
+        Option.Some(item) => { return true; },
+        Option.None => { return false; }
+    }
+}
+fn has_aggregate(value: &Option[Ast.QueryAggregate]) -> Bool {
+    match value {
+        Option.Some(item) => { return true; },
+        Option.None => { return false; }
+    }
+}
+
+record CryptoTask { next: Int; code: Int; op: Ast.Span; list: Int; count: Int; line: Int; }
+record CryptoLink { previous: Int; value: Ast.CryptoId; }
+fn crypto_push(tasks: &mut Seq[CryptoTask], task: CryptoTask) -> Int {
+    let index: Int = length(tasks);
+    append_to[CryptoTask](&mut tasks,task);
+    return index;
+}
+fn crypto_args(links: &Seq[CryptoLink], head: Int, count: Int) -> Seq[Ast.CryptoId] {
+    let result: Seq[Ast.CryptoId] = seq[Ast.CryptoId](count);
+    for i in 0..count { append_to[Ast.CryptoId](&mut result,Ast.CryptoId {index:0}); }
+    let cursor: Int = head;
+    for i in 0..count {
+        let id: Int = at(links,cursor).value.index;
+        set_at[Ast.CryptoId](&mut result,count - i - 1,Ast.CryptoId {index:id});
+        cursor = at(links,cursor).previous;
+    }
+    return result;
+}
+fn crypto_expression(s: &mut State) -> Ast.CryptoId {
+    let tasks: Seq[CryptoTask] = seq[CryptoTask](s.capacity * 4 + 8);
+    let links: Seq[CryptoLink] = seq[CryptoLink](s.capacity);
+    let head: Int = crypto_push(&mut tasks,CryptoTask {
+        next:0 - 1,code:0,op:empty_span(),list:0 - 1,count:0,line:0
+    });
+    let last: Ast.CryptoId = Ast.CryptoId {index:0};
+    loop s.capacity * 8 + 8 {
+        if head < 0 || bad(s) { break; } else { }
+        let task: Int = head;
+        head = at(tasks,task).next;
+        let code: Int = at(tasks,task).code;
+        if code == 0 {
+            let current: Int = line(s);
+            let op: Ast.Span = span(s);
+            if kind(s) == 2 { advance(s); }
+            else if kind(s) == 1 && !reserved(s) { advance(s); }
+            else { error(s,&"expected crypto input, operator secret name, or operation"); }
+            if take(s,&"(") {
+                if take(s,&")") {
+                    last = Arena.add_crypto(&mut s.program,op,seq[Ast.CryptoId](0),current);
+                } else {
+                    head = crypto_push(&mut tasks,CryptoTask {
+                        next:head,code:1,op:op,list:0 - 1,count:0,line:current
+                    });
+                    head = crypto_push(&mut tasks,CryptoTask {
+                        next:head,code:0,op:empty_span(),list:0 - 1,count:0,line:0
+                    });
+                }
+            } else {
+                last = Arena.add_crypto(&mut s.program,op,seq[Ast.CryptoId](0),current);
+            }
+        } else {
+            let link: Int = length(links);
+            append_to[CryptoLink](&mut links,CryptoLink {
+                previous:at(tasks,task).list,value:Ast.CryptoId {index:last.index}
+            });
+            let count: Int = at(tasks,task).count + 1;
+            if take(s,&")") {
+                let args: Seq[Ast.CryptoId] = crypto_args(&links,link,count);
+                last = Arena.add_crypto(&mut s.program,copy_span(&at(tasks,task).op),args,at(tasks,task).line);
+            } else {
+                expect(s,&",");
+                let parent_op: Ast.Span = copy_span(&at(tasks,task).op);
+                let parent_line: Int = at(tasks,task).line;
+                head = crypto_push(&mut tasks,CryptoTask {
+                    next:head,code:1,op:parent_op,
+                    list:link,count:count,line:parent_line
+                });
+                head = crypto_push(&mut tasks,CryptoTask {
+                    next:head,code:0,op:empty_span(),list:0 - 1,count:0,line:0
+                });
+            }
+        }
+    }
+    return last;
+}
+
+record ExprTask {
+    next: Int; code: Int; minimum: Int; op: Int; line: Int;
+    a: Int; b: Int; c: Int; d: Int; name: Ast.Span; other: Ast.Span;
+}
+record ExprLink { previous: Int; value: Ast.ExprId; }
+record FieldLink { previous: Int; name: Ast.Span; value: Ast.ExprId; }
+record ItemLink { previous: Int; item: Ast.CollectionItem; }
+record ArmLink { previous: Int; arm: Ast.MatchArm; }
+fn push_work(work: &mut Seq[ExprTask], entry: ExprTask) -> Int {
+    let index: Int = length(work);
+    append_to[ExprTask](&mut work,entry);
+    return index;
+}
+fn simple(work: &mut Seq[ExprTask], next: Int, code: Int, minimum: Int) -> Int {
+    return push_work(work,ExprTask {
+        next:next,code:code,minimum:minimum,op:0,line:0,a:0,b:0,c:0,d:0,
+        name:empty_span(),other:empty_span()
+    });
+}
+fn binary_op(s: &State) -> Int {
+    if kind(s) != 4 { return 0; } else { }
+    if at_word(s,&"||") { return 11; } else { }
+    if at_word(s,&"&&") { return 10; } else { }
+    if at_word(s,&"==") { return 8; } else { }
+    if at_word(s,&"!=") { return 9; } else { }
+    if at_word(s,&"<") { return 4; } else { }
+    if at_word(s,&"<=") { return 5; } else { }
+    if at_word(s,&">") { return 6; } else { }
+    if at_word(s,&">=") { return 7; } else { }
+    if at_word(s,&"+") { return 1; } else { }
+    if at_word(s,&"-") { return 2; } else { }
+    if at_word(s,&"*") { return 3; } else { }
+    return 0;
+}
+fn precedence(op: Int) -> Int {
+    if op == 11 { return 1; } else { }
+    if op == 10 { return 2; } else { }
+    if op == 8 || op == 9 { return 3; } else { }
+    if op >= 4 && op <= 7 { return 4; } else { }
+    if op == 1 || op == 2 { return 5; } else { }
+    if op == 3 { return 6; } else { }
+    return 0;
+}
+fn expr_args(links: &Seq[ExprLink], last: Int, count: Int) -> Seq[Ast.ExprId] {
+    let result: Seq[Ast.ExprId] = seq[Ast.ExprId](count);
+    for i in 0..count { append_to[Ast.ExprId](&mut result,Ast.ExprId {index:0}); }
+    let cursor: Int = last;
+    for i in 0..count {
+        set_at[Ast.ExprId](&mut result,count - i - 1,Ast.ExprId {index:at(links,cursor).value.index});
+        cursor = at(links,cursor).previous;
+    }
+    return result;
+}
+fn record_fields(links: &Seq[FieldLink], last: Int, count: Int) -> Seq[Ast.RecordEntry] {
+    let result: Seq[Ast.RecordEntry] = seq[Ast.RecordEntry](count);
+    for i in 0..count {
+        append_to[Ast.RecordEntry](&mut result,Ast.RecordEntry {name:empty_span(),value:Ast.ExprId {index:0}});
+    }
+    let cursor: Int = last;
+    for i in 0..count {
+        set_at[Ast.RecordEntry](&mut result,count - i - 1,Ast.RecordEntry {
+            name:copy_span(&at(links,cursor).name),
+            value:Ast.ExprId {index:at(links,cursor).value.index}
+        });
+        cursor = at(links,cursor).previous;
+    }
+    return result;
+}
+fn collection_items(links: &Seq[ItemLink], last: Int, count: Int) -> Seq[Ast.CollectionItem] {
+    let result: Seq[Ast.CollectionItem] = seq[Ast.CollectionItem](count);
+    for i in 0..count {
+        append_to[Ast.CollectionItem](&mut result,Ast.CollectionItem {
+            key:Ast.ExprId {index:0},value:none[Ast.ExprId]()
+        });
+    }
+    let cursor: Int = last;
+    for i in 0..count {
+        let value: Option[Ast.ExprId] = item_value(&at(links,cursor).item);
+        set_at[Ast.CollectionItem](&mut result,count - i - 1,Ast.CollectionItem {
+            key:Ast.ExprId {index:at(links,cursor).item.key.index},value:value
+        });
+        cursor = at(links,cursor).previous;
+    }
+    return result;
+}
+fn item_value(item: &Ast.CollectionItem) -> Option[Ast.ExprId] {
+    match item.value {
+        Option.Some(id) => { return some[Ast.ExprId](Ast.ExprId {index:id.index}); },
+        Option.None => { return none[Ast.ExprId](); }
+    }
+}
+fn match_arms(links: &Seq[ArmLink], last: Int, count: Int) -> Seq[Ast.MatchArm] {
+    let result: Seq[Ast.MatchArm] = seq[Ast.MatchArm](count);
+    for i in 0..count {
+        append_to[Ast.MatchArm](&mut result,Ast.MatchArm {
+            ty:empty_span(),case_name:empty_span(),binding:none[Ast.Span](),
+            value:Ast.ExprId {index:0},line:0
+        });
+    }
+    let cursor: Int = last;
+    for i in 0..count {
+        set_at[Ast.MatchArm](&mut result,count - i - 1,Ast.MatchArm {
+            ty:copy_span(&at(links,cursor).arm.ty),
+            case_name:copy_span(&at(links,cursor).arm.case_name),
+            binding:arm_binding(&at(links,cursor).arm),
+            value:Ast.ExprId {index:at(links,cursor).arm.value.index},
+            line:at(links,cursor).arm.line
+        });
+        cursor = at(links,cursor).previous;
+    }
+    return result;
+}
+fn arm_binding(arm: &Ast.MatchArm) -> Option[Ast.Span] {
+    match arm.binding {
+        Option.Some(v) => { return some[Ast.Span](copy_span(&v)); },
+        Option.None => { return none[Ast.Span](); }
+    }
+}
+fn text_literal(s: &mut State, quoted_value: Ast.Span) -> Bytes {
+    let output: Bytes = bytes(quoted_value.length);
+    let i: Int = 0;
+    loop quoted_value.length + 1 {
+        if i >= quoted_value.length { break; } else { }
+        let c: Int = get(s.program.source,quoted_value.start + i);
+        if c == 92 {
+            if i + 1 >= quoted_value.length {
+                error_at(s,quoted_value.line,&"truncated text escape"); break;
+            } else { }
+            let escaped: Int = get(s.program.source,quoted_value.start + i + 1);
+            if escaped == 110 { push_to(&mut output,10); }
+            else if escaped == 114 { push_to(&mut output,13); }
+            else if escaped == 116 { push_to(&mut output,9); }
+            else if escaped == 34 || escaped == 92 { push_to(&mut output,escaped); }
+            else { error_at(s,quoted_value.line,&"unsupported text escape"); break; }
+            i = i + 2;
+        } else {
+            push_to(&mut output,c);
+            i = i + 1;
+        }
+    }
+    return output;
+}
+fn nibble(c: Int) -> Int {
+    if c >= 48 && c <= 57 { return c - 48; } else { }
+    if c >= 65 && c <= 70 { return c - 55; } else { }
+    if c >= 97 && c <= 102 { return c - 87; } else { }
+    return 0 - 1;
+}
+fn byte_literal(s: &mut State, quoted_value: Ast.Span) -> Bytes {
+    let output: Bytes = bytes(quoted_value.length / 2);
+    if quoted_value.length % 2 != 0 {
+        error_at(s,quoted_value.line,&"byte literal requires pairs of hexadecimal digits");
+        return output;
+    } else { }
+    for i in 0..quoted_value.length / 2 {
+        let high: Int = nibble(get(s.program.source,quoted_value.start + i * 2));
+        let low: Int = nibble(get(s.program.source,quoted_value.start + i * 2 + 1));
+        if high < 0 || low < 0 { error_at(s,quoted_value.line,&"byte literal requires hexadecimal digits"); return output; } else { }
+        push_to(&mut output,high * 16 + low);
+    }
+    return output;
+}
+fn is_row(s: &State, name: &Ast.Span) -> Bool {
+    for i in 0..length(s.rows) {
+        if i >= at(s.row_start,0) && Buffers.range_equal(&s.program.source,name.start,name.length,
+            &s.program.source,at(s.rows,i).start,at(s.rows,i).length) { return true; } else { }
+    }
+    return false;
+}
+fn literal_i128(s: &mut State, digits: &Ast.Span) -> Bool {
+    if !Wide.integral_fits_i128(&s.program.source,digits.start,digits.length) {
+        error(s,&"decimal literal exceeds scaled i64 range");
+        return false;
+    } else { }
+    return true;
+}
+
+fn action(next: Int, code: Int, minimum: Int,
+    op: Int, current: Int, a: Int, b: Int, c: Int, d: Int,
+    name: Ast.Span, other: Ast.Span, work: &mut Seq[ExprTask]) -> Int {
+    return push_work(work,ExprTask {
+        next:next,code:code,minimum:minimum,op:op,line:current,
+        a:a,b:b,c:c,d:d,name:name,other:other
+    });
+}
+fn typed(s: &State, name: &Bytes) -> Bool {
+    return at_word(s,name) && next_word(s,&"[");
+}
+fn record_open(s: &State) -> Bool {
+    let pos: Int = position(s);
+    return at_word(s,&"{") && pos + 2 < length(s.tokens) &&
+        at(s.tokens,pos + 1).kind == 1 &&
+        Buffers.range_equal(&s.program.source,at(s.tokens,pos + 2).start,
+            at(s.tokens,pos + 2).length,&":",0,1);
+}
+fn expression(s: &mut State, minimum: Int) -> Ast.ExprId {
+    let work: Seq[ExprTask] = seq[ExprTask](s.capacity * 16 + 32);
+    let arguments: Seq[ExprLink] = seq[ExprLink](s.capacity);
+    let fields: Seq[FieldLink] = seq[FieldLink](s.capacity);
+    let items: Seq[ItemLink] = seq[ItemLink](s.capacity);
+    let arms: Seq[ArmLink] = seq[ArmLink](s.capacity);
+    let head: Int = simple(&mut work,0 - 1,0,minimum);
+    let last: Ast.ExprId = Ast.ExprId {index:0};
+    loop s.capacity * 24 + 64 {
+        if head < 0 || bad(s) { break; } else { }
+        let step: Int = head;
+        head = at(work,step).next;
+        let code: Int = at(work,step).code;
+        let current: Int = line(s);
+        // 26 parses a unary operand; 20 resumes a collection join's RHS.
+        if code == 0 || code == 26 {
+            if code == 0 {
+                let min: Int = at(work,step).minimum;
+                head = simple(&mut work,head,1,min);
+            } else { }
+            let begin: Int = line(s);
+            if take(s,&"-") {
+                if kind(s) == 2 {
+                    let value: Int = integer(s,true);
+                    last = Arena.add_expr(&mut s.program,Ast.ExprKind.Integer(value),begin);
+                } else {
+                    head = action(head,3,0,1,begin,0,0,0,0,empty_span(),empty_span(),&mut work);
+                    head = simple(&mut work,head,26,0);
+                }
+            } else if take(s,&"!") {
+                head = action(head,3,0,2,begin,0,0,0,0,empty_span(),empty_span(),&mut work);
+                head = simple(&mut work,head,26,0);
+            } else if take(s,&"(") {
+                head = simple(&mut work,head,2,0);
+                head = simple(&mut work,head,0,0);
+            } else if typed(s,&"convert") || typed(s,&"narrow") ||
+                typed(s,&"rescale") || typed(s,&"round") || typed(s,&"length") {
+                let op: Int = 0;
+                if take(s,&"convert") { op = 1; }
+                else if take(s,&"narrow") { op = 2; }
+                else if take(s,&"rescale") { op = 3; }
+                else if take(s,&"round") { op = 4; }
+                else { expect(s,&"length"); op = 5; }
+                expect(s,&"[");
+                let ty: Ast.Span = type_name(s);
+                expect(s,&"]"); expect(s,&"(");
+                head = action(head,5,0,op,begin,0,0,0,0,ty,empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            } else if typed(s,&"multiply") || typed(s,&"divide") {
+                let op: Int = 1;
+                if take(s,&"divide") { op = 2; } else { expect(s,&"multiply"); }
+                expect(s,&"["); let ty: Ast.Span = identifier(s); expect(s,&"]"); expect(s,&"(");
+                head = action(head,6,0,op,begin,0,0,0,0,ty,empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            } else if typed(s,&"decimal") {
+                advance(s);
+                expect(s,&"["); let ty: Ast.Span = identifier(s); expect(s,&"]"); expect(s,&"(");
+                let negative: Bool = take(s,&"-");
+                if kind(s) != 2 { error(s,&"expected decimal digits"); } else { }
+                let digits: Ast.Span = span(s);
+                literal_i128(s,&digits);
+                advance(s);
+                let fractional: Option[Ast.Span] = none[Ast.Span]();
+                if take(s,&".") {
+                    if kind(s) != 2 { error(s,&"expected fractional decimal digits"); } else { }
+                    fractional = some[Ast.Span](span(s));
+                    advance(s);
+                } else { }
+                expect(s,&")");
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Decimal(Ast.DecimalValue {
+                    ty:ty,negative:negative,integral:digits,fractional:fractional
+                }),begin);
+            } else if typed(s,&"big") {
+                advance(s); expect(s,&"[");
+                let ty: Ast.Span = identifier(s);
+                expect(s,&"]"); expect(s,&"(");
+                let value: Ast.Span = quoted(s);
+                expect(s,&")");
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.BigInt(Ast.TextValue {
+                    ty:ty,value:value
+                }),begin);
+            } else if typed(s,&"text") || typed(s,&"bytes") {
+                let text: Bool = take(s,&"text");
+                if !text { expect(s,&"bytes"); } else { }
+                expect(s,&"["); let ty: Ast.Span = identifier(s); expect(s,&"]"); expect(s,&"(");
+                let content: Ast.Span = quoted(s);
+                if text {
+                    let value: Bytes = text_literal(s,content);
+                    expect(s,&")");
+                    last = Arena.add_expr(&mut s.program,Ast.ExprKind.Text(Ast.LiteralValue {
+                        ty:ty,value:value
+                    }),begin);
+                } else {
+                    let value: Bytes = byte_literal(s,content);
+                    expect(s,&")");
+                    last = Arena.add_expr(&mut s.program,Ast.ExprKind.BytesLiteral(Ast.LiteralValue {
+                        ty:ty,value:value
+                    }),begin);
+                }
+            } else if typed(s,&"items") {
+                advance(s); expect(s,&"[");
+                let ty: Ast.Span = type_name(s);
+                expect(s,&"]"); expect(s,&"(");
+                head = action(head,16,0,0,begin,0 - 1,0,0,0,ty,empty_span(),&mut work);
+            } else if collection_call(s) > 0 {
+                let op: Int = collection_call(s);
+                advance(s);
+                let ty: Ast.Span = empty_span();
+                if take(s,&"[") {
+                    ty = type_name(s);
+                    expect(s,&"]");
+                } else { }
+                expect(s,&"(");
+                head = action(head,19,0,op,begin,0,0 - 1,0 - 1,0,ty,empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            } else if take(s,&"if") {
+                head = action(head,8,0,0,begin,0,0,0,0,empty_span(),empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            } else if take(s,&"match") {
+                head = action(head,22,0,0,begin,0,0,0,0,empty_span(),empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            } else if take(s,&"true") {
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Boolean(true),begin);
+            } else if take(s,&"false") {
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Boolean(false),begin);
+            } else if take(s,&"row") {
+                let token: Int = position(s) - 1;
+                let prefix: Ast.Span = Ast.Span {
+                    start:at(s.tokens,token).start,length:at(s.tokens,token).length,line:begin
+                };
+                let delimiter: Ast.Span = span(s);
+                expect(s,&".");
+                let member: Ast.Span = identifier(s);
+                let full: Ast.Span = join_span(s,&prefix,&delimiter,&member);
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Variable(Ast.VarValue {
+                    name:full,row_prefix:true
+                }),begin);
+            } else if kind(s) == 2 {
+                let value: Int = integer(s,false);
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Integer(value),begin);
+            } else {
+                let name: Ast.Span = identifier(s);
+                if record_open(s) {
+                    expect(s,&"{");
+                    head = action(head,14,0,0,begin,0 - 1,0,0,0,name,empty_span(),&mut work);
+                } else if at_word(s,&".") {
+                    let delimiter: Ast.Span = span(s);
+                    advance(s);
+                    let member: Ast.Span = identifier(s);
+                    if is_row(s,&name) {
+                        let full: Ast.Span = join_span(s,&name,&delimiter,&member);
+                        last = Arena.add_expr(&mut s.program,Ast.ExprKind.Variable(Ast.VarValue {
+                            name:full,row_prefix:false
+                        }),begin);
+                    } else if take(s,&"(") {
+                        head = action(head,11,0,0,begin,0,0,0,0,name,member,&mut work);
+                        head = simple(&mut work,head,0,0);
+                    } else {
+                        let variable: Ast.ExprId = Arena.add_expr(&mut s.program,
+                            Ast.ExprKind.Variable(Ast.VarValue {name:name,row_prefix:false}),begin);
+                        last = Arena.add_expr(&mut s.program,Ast.ExprKind.Member(Ast.MemberValue {
+                            value:variable,field:member
+                        }),begin);
+                    }
+                } else if take(s,&"(") {
+                    head = action(head,12,0,0,begin,0 - 1,0,0,0,name,empty_span(),&mut work);
+                } else {
+                    last = Arena.add_expr(&mut s.program,Ast.ExprKind.Variable(Ast.VarValue {
+                        name:name,row_prefix:false
+                    }),begin);
+                }
+            }
+        } else if code == 1 {
+            let min: Int = at(work,step).minimum;
+            if take(s,&".") {
+                let field_name: Ast.Span = identifier(s);
+                let original: Int = at(s.program.exprs,Arena.expr_index(&s.program,Ast.ExprId {index:last.index})).line;
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Member(Ast.MemberValue {
+                    value:Ast.ExprId {index:last.index},field:field_name
+                }),original);
+                head = simple(&mut work,head,1,min);
+            } else {
+                let op: Int = binary_op(s);
+                let priority: Int = precedence(op);
+                if op != 0 && priority >= min {
+                    let operator_line: Int = line(s);
+                    advance(s);
+                    head = simple(&mut work,head,1,min);
+                    head = action(head,4,0,op,operator_line,last.index,0,0,0,
+                        empty_span(),empty_span(),&mut work);
+                    head = simple(&mut work,head,0,priority + 1);
+                } else { }
+            }
+        } else if code == 2 {
+            expect(s,&")");
+        } else if code == 3 {
+            if at(work,step).op == 1 {
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Negative(Ast.ExprId {index:last.index}),
+                    at(work,step).line);
+            } else {
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Not(Ast.ExprId {index:last.index}),
+                    at(work,step).line);
+            }
+        } else if code == 4 {
+            let pair: Ast.BinaryData = Ast.BinaryData {
+                op:at(work,step).op,left:Ast.ExprId {index:at(work,step).a},
+                right:Ast.ExprId {index:last.index}
+            };
+            last = Arena.add_expr(&mut s.program,Ast.ExprKind.Binary(pair),at(work,step).line);
+        } else if code == 5 {
+            expect(s,&")");
+            let ty: Ast.Span = copy_span(&at(work,step).name);
+            let val: Ast.TypedValue = Ast.TypedValue {ty:ty,value:Ast.ExprId {index:last.index}};
+            let op: Int = at(work,step).op;
+            if op == 1 { last = Arena.add_expr(&mut s.program,Ast.ExprKind.Convert(val),at(work,step).line); }
+            else if op == 2 { last = Arena.add_expr(&mut s.program,Ast.ExprKind.Narrow(val),at(work,step).line); }
+            else if op == 3 { last = Arena.add_expr(&mut s.program,Ast.ExprKind.Rescale(val),at(work,step).line); }
+            else if op == 4 { last = Arena.add_expr(&mut s.program,Ast.ExprKind.Round(val),at(work,step).line); }
+            else { last = Arena.add_expr(&mut s.program,Ast.ExprKind.Length(val),at(work,step).line); }
+        } else if code == 6 {
+            expect(s,&",");
+            head = action(head,7,0,at(work,step).op,at(work,step).line,last.index,0,0,0,
+                copy_span(&at(work,step).name),empty_span(),&mut work);
+            head = simple(&mut work,head,0,0);
+        } else if code == 7 {
+            expect(s,&")");
+            let pair: Ast.TypedPair = Ast.TypedPair {
+                ty:copy_span(&at(work,step).name),
+                left:Ast.ExprId {index:at(work,step).a},right:Ast.ExprId {index:last.index}
+            };
+            if at(work,step).op == 1 {
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Multiply(pair),at(work,step).line);
+            } else {
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Divide(pair),at(work,step).line);
+            }
+        } else if code == 8 {
+            expect(s,&"{");
+            head = action(head,9,0,0,at(work,step).line,last.index,0,0,0,
+                empty_span(),empty_span(),&mut work);
+            head = simple(&mut work,head,0,0);
+        } else if code == 9 {
+            expect(s,&"}"); expect(s,&"else"); expect(s,&"{");
+            head = action(head,10,0,0,at(work,step).line,
+                at(work,step).a,last.index,0,0,empty_span(),empty_span(),&mut work);
+            head = simple(&mut work,head,0,0);
+        } else if code == 10 {
+            expect(s,&"}");
+            last = Arena.add_expr(&mut s.program,Ast.ExprKind.If(Ast.IfValue {
+                condition:Ast.ExprId {index:at(work,step).a},
+                yes:Ast.ExprId {index:at(work,step).b},no:Ast.ExprId {index:last.index}
+            }),at(work,step).line);
+        } else if code == 11 {
+            expect(s,&")");
+            last = Arena.add_expr(&mut s.program,Ast.ExprKind.Construct(Ast.VariantValue {
+                ty:copy_span(&at(work,step).name),
+                case_name:copy_span(&at(work,step).other),
+                payload:some[Ast.ExprId](Ast.ExprId {index:last.index})
+            }),at(work,step).line);
+        } else if code == 12 {
+            let prev: Int = at(work,step).a;
+            let count: Int = at(work,step).b;
+            if take(s,&")") {
+                let args: Seq[Ast.ExprId] = expr_args(&arguments,prev,count);
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Call(Ast.CallValue {
+                    name:copy_span(&at(work,step).name),args:args
+                }),at(work,step).line);
+            } else {
+                head = action(head,13,0,0,at(work,step).line,prev,count,0,0,
+                    copy_span(&at(work,step).name),empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            }
+        } else if code == 13 {
+            let link: Int = length(arguments);
+            append_to[ExprLink](&mut arguments,ExprLink {
+                previous:at(work,step).a,value:Ast.ExprId {index:last.index}
+            });
+            if !at_word(s,&")") { expect(s,&","); } else { }
+            head = action(head,12,0,0,at(work,step).line,link,
+                at(work,step).b + 1,0,0,copy_span(&at(work,step).name),empty_span(),&mut work);
+        } else if code == 14 {
+            let prev: Int = at(work,step).a;
+            let count: Int = at(work,step).b;
+            if take(s,&"}") {
+                let entries: Seq[Ast.RecordEntry] = record_fields(&fields,prev,count);
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Record(Ast.RecordValue {
+                    ty:copy_span(&at(work,step).name),fields:entries
+                }),at(work,step).line);
+            } else {
+                let field_name: Ast.Span = identifier(s);
+                expect(s,&":");
+                head = action(head,15,0,0,at(work,step).line,prev,count,0,0,
+                    copy_span(&at(work,step).name),field_name,&mut work);
+                head = simple(&mut work,head,0,0);
+            }
+        } else if code == 15 {
+            let link: Int = length(fields);
+            append_to[FieldLink](&mut fields,FieldLink {
+                previous:at(work,step).a,name:copy_span(&at(work,step).other),
+                value:Ast.ExprId {index:last.index}
+            });
+            if !at_word(s,&"}") { expect(s,&","); } else { }
+            head = action(head,14,0,0,at(work,step).line,link,
+                at(work,step).b + 1,0,0,copy_span(&at(work,step).name),empty_span(),&mut work);
+        } else if code == 16 {
+            let prev: Int = at(work,step).a;
+            let count: Int = at(work,step).b;
+            if take(s,&")") {
+                let values: Seq[Ast.CollectionItem] = collection_items(&items,prev,count);
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Collection(Ast.CollectionValue {
+                    ty:copy_span(&at(work,step).name),items:values
+                }),at(work,step).line);
+            } else if take(s,&"(") {
+                head = action(head,17,0,0,at(work,step).line,prev,count,0,0,
+                    copy_span(&at(work,step).name),empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            } else {
+                head = action(head,18,0,0,at(work,step).line,prev,0,count,0,
+                    copy_span(&at(work,step).name),empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            }
+        } else if code == 17 {
+            expect(s,&",");
+            head = action(head,18,0,0,at(work,step).line,
+                at(work,step).a,last.index,at(work,step).b,1,
+                copy_span(&at(work,step).name),empty_span(),&mut work);
+            head = simple(&mut work,head,0,0);
+        } else if code == 18 {
+            let entry: Ast.CollectionItem = Ast.CollectionItem {
+                key:Ast.ExprId {index:last.index},value:none[Ast.ExprId]()
+            };
+            if at(work,step).d == 1 {
+                expect(s,&")");
+                entry = Ast.CollectionItem {
+                    key:Ast.ExprId {index:at(work,step).b},
+                    value:some[Ast.ExprId](Ast.ExprId {index:last.index})
+                };
+            } else { }
+            let link: Int = length(items);
+            append_to[ItemLink](&mut items,ItemLink {previous:at(work,step).a,item:entry});
+            if !at_word(s,&")") { expect(s,&","); } else { }
+            head = action(head,16,0,0,at(work,step).line,link,
+                at(work,step).c + 1,0,0,copy_span(&at(work,step).name),empty_span(),&mut work);
+        } else if code == 19 {
+            if at(work,step).op == 8 {
+                expect(s,&",");
+                head = action(head,20,0,at(work,step).op,at(work,step).line,
+                    last.index,0,0,0,copy_span(&at(work,step).name),empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            } else {
+                head = action(head,21,0,at(work,step).op,at(work,step).line,
+                    last.index,0 - 1,0 - 1,0,copy_span(&at(work,step).name),empty_span(),&mut work);
+            }
+        } else if code == 20 {
+            head = action(head,21,0,at(work,step).op,at(work,step).line,
+                at(work,step).a,last.index,0 - 1,0,copy_span(&at(work,step).name),empty_span(),&mut work);
+        } else if code == 21 {
+            if take(s,&")") {
+                let args: Seq[Ast.ExprId] = expr_args(&arguments,at(work,step).c,at(work,step).d);
+                let result: Option[Ast.Span] = none[Ast.Span]();
+                if at(work,step).name.length > 0 {
+                    result = some[Ast.Span](copy_span(&at(work,step).name));
+                } else { }
+                let other: Option[Ast.ExprId] = none[Ast.ExprId]();
+                if at(work,step).b >= 0 {
+                    other = some[Ast.ExprId](Ast.ExprId {index:at(work,step).b});
+                } else { }
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.CollectionOp(Ast.CollectionCall {
+                    op:at(work,step).op,result:result,
+                    source:Ast.ExprId {index:at(work,step).a},other:other,args:args
+                }),at(work,step).line);
+            } else if take(s,&",") {
+                head = action(head,25,0,at(work,step).op,at(work,step).line,
+                    at(work,step).a,at(work,step).b,at(work,step).c,at(work,step).d,
+                    copy_span(&at(work,step).name),empty_span(),&mut work);
+                head = simple(&mut work,head,0,0);
+            } else {
+                error(s,&"expected ',' or ')' in collection operation");
+            }
+        } else if code == 25 {
+            let link: Int = length(arguments);
+            append_to[ExprLink](&mut arguments,ExprLink {
+                previous:at(work,step).c,value:Ast.ExprId {index:last.index}
+            });
+            head = action(head,21,0,at(work,step).op,at(work,step).line,
+                at(work,step).a,at(work,step).b,link,at(work,step).d + 1,
+                copy_span(&at(work,step).name),empty_span(),&mut work);
+        } else if code == 22 {
+            expect(s,&"{");
+            head = action(head,23,0,0,at(work,step).line,
+                last.index,0 - 1,0,0,empty_span(),empty_span(),&mut work);
+        } else if code == 23 {
+            if take(s,&"}") {
+                let cases: Seq[Ast.MatchArm] = match_arms(&arms,at(work,step).b,at(work,step).c);
+                last = Arena.add_expr(&mut s.program,Ast.ExprKind.Match(Ast.MatchValue {
+                    value:Ast.ExprId {index:at(work,step).a},arms:cases
+                }),at(work,step).line);
+            } else {
+                let arm_line: Int = line(s);
+                let ty: Ast.Span = identifier(s); expect(s,&".");
+                let case_name: Ast.Span = identifier(s);
+                let binding_start: Int = 0 - 1;
+                let binding_length: Int = 0;
+                if take(s,&"(") {
+                    let binding: Ast.Span = identifier(s);
+                    if binding.length == 1 && get(s.program.source,binding.start) == 95 {
+                        error(s,&"'_' cannot bind a match payload");
+                    } else { }
+                    expect(s,&")");
+                    binding_start = binding.start;
+                    binding_length = binding.length;
+                } else { }
+                expect(s,&"=>");
+                head = action(head,24,binding_length,0,arm_line,
+                    at(work,step).a,at(work,step).b,at(work,step).c,binding_start,ty,case_name,&mut work);
+                head = simple(&mut work,head,0,0);
+            }
+        } else if code == 24 {
+            let binding: Option[Ast.Span] = none[Ast.Span]();
+            if at(work,step).d >= 0 {
+                binding = some[Ast.Span](Ast.Span {
+                    start:at(work,step).d,length:at(work,step).minimum,line:at(work,step).line
+                });
+            } else { }
+            let link: Int = length(arms);
+            append_to[ArmLink](&mut arms,ArmLink {
+                previous:at(work,step).b,
+                arm:Ast.MatchArm {
+                    ty:copy_span(&at(work,step).name),
+                    case_name:copy_span(&at(work,step).other),
+                    binding:binding,value:Ast.ExprId {index:last.index},line:at(work,step).line
+                }
+            });
+            if !at_word(s,&"}") { expect(s,&","); } else { }
+            head = action(head,23,0,0,at(work,step).line,
+                at(work,step).a,link,at(work,step).c + 1,0,empty_span(),empty_span(),&mut work);
+        } else {
+            error(s,&"invalid expression worklist state");
+        }
+    }
+    return last;
+}

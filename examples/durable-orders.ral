@@ -1,0 +1,58 @@
+// Native durable work; all effects are verifier-checked RAL transitions.
+type Units = Int[0, 100];
+table Orders {
+    stock: Units;
+    reserved: Units;
+    completed: Units;
+    // Limited authority requires fresh role authorization on every durable operation.
+    permit read role 1;
+    permit write role 1;
+    audit;
+    observe;
+    invariant conservation: row.stock + row.reserved + row.completed == 100;
+    transition reserve(q: Units) {
+        require available: row.stock >= q;
+        set stock = row.stock - q;
+        set reserved = row.reserved + q;
+    }
+    transition complete(q: Units) {
+        require held: row.reserved >= q;
+        set reserved = row.reserved - q;
+        set completed = row.completed + q;
+    }
+    transition reverse(q: Units) {
+        require completed: row.completed >= q;
+        set completed = row.completed - q;
+        set stock = row.stock + q;
+    }
+}
+// The outbox effect publishes one immutable outbox event with this transaction. The event
+// JSON is validated as Incoming's typed envelope by from_outbox before ack.
+table Dispatch {
+    published: Units;
+    permit read role 1;
+    permit write role 1;
+}
+keyed transaction publish(order: Orders, dispatch: Dispatch)(q: Units) {
+    require capacity: dispatch.published + q <= 100;
+    set dispatch.published = dispatch.published + q;
+}
+
+queue Incoming {
+    message: Units;
+    version 1;
+    attempts 3;
+    effect Orders.reserve;
+}
+job Fulfillment {
+    checkpoint: Units;
+    attempts 3;
+    effect Orders.complete;
+    compensate Orders.reverse;
+}
+job Recurring {
+    checkpoint: Units;
+    attempts 3;
+    period_ms 60000;
+    effect Orders.complete;
+}

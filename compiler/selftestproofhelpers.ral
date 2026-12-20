@@ -1,0 +1,131 @@
+module SelftestProofHelpers;
+import "compiler/ast.ral";
+import "compiler/parser.ral";
+import "compiler/semantics.ral";
+import "compiler/selftestsupport.ral";
+import "stdlib/buffers.ral";
+
+pub fn parse(source: Bytes) -> Ast.Program {
+    match Parser.parse(source) {
+        Result.Ok(program) => { return program; },
+        Result.Err(reason) => { return fail[Ast.Program](reason); }
+    }
+}
+
+pub fn ints(first: Int, second: Int) -> Seq[Int] {
+    let values: Seq[Int] = seq[Int](2);
+    append_to[Int](&mut values,first);
+    append_to[Int](&mut values,second);
+    return values;
+}
+pub fn args(value: Int) -> Seq[Int] {
+    let values: Seq[Int] = seq[Int](1);
+    append_to[Int](&mut values,value);
+    return values;
+}
+pub fn no_args() -> Seq[Int] { return seq[Int](0); }
+pub fn identity(table: &Bytes, name: &Bytes, id: Int, arguments: Seq[Int]) -> Semantics.Identity {
+    let t: Bytes = slice(table,0,length(table),length(table));
+    let n: Bytes = slice(name,0,length(name),length(name));
+    return Semantics.Identity { table: t, id: id, transition: n, arguments: arguments };
+}
+pub fn model(program: &Ast.Program) -> Int {
+    match Semantics.new(program) {
+        Result.Ok(n) => { return SelftestSupport.expect(true,"supported abstract source"); },
+        Result.Err(f) => { return fail[Int]("abstract model unexpectedly rejected supported source"); }
+    }
+}
+pub fn rejected_model(program: &Ast.Program) -> Int {
+    match Semantics.new(program) {
+        Result.Err(f) => { return SelftestSupport.expect(failure(&f,8,""),"unsupported abstract source rejected as InvalidSource"); },
+        Result.Ok(n) => { return fail[Int]("unsupported abstract source admitted"); }
+    }
+}
+pub fn failure(failure: &Semantics.Failure, kind: Int, label: &Bytes) -> Bool {
+    match failure {
+        Semantics.Failure.Missing => { return kind == 1; },
+        Semantics.Failure.AlreadyExists => { return kind == 2; },
+        Semantics.Failure.Forbidden => { return kind == 3; },
+        Semantics.Failure.KeyConflict => { return kind == 4; },
+        Semantics.Failure.Guard(name) => { return kind == 5 && equal(name,label); },
+        Semantics.Failure.Arithmetic => { return kind == 6; },
+        Semantics.Failure.InvalidValue => { return kind == 7; },
+        Semantics.Failure.InvalidSource => { return kind == 8; }
+    }
+}
+pub fn row_equals(actual: &Seq[Int], expected: &Seq[Int]) -> Bool {
+    if length(actual) != length(expected) { return false; } else {}
+    for i in 0..length(actual) { if at(actual,i) != at(expected,i) { return false; } else {} }
+    return true;
+}
+// Kind: Created=1 Applied=2 Fresh=3 Replay=4 Rejected=5 CommitUnknown=6.
+pub fn observed(observation: &Semantics.Observation, committed: Bool, kind: Int, row: &Seq[Int], failure_kind: Int, label: &Bytes) -> Int {
+    if observation.committed != committed { return SelftestSupport.expect(false,"wrong durable commit flag"); } else {}
+    match observation.response {
+        Option.None => { return SelftestSupport.expect(kind == 0,"unexpected missing response"); },
+        Option.Some(outcome) => {
+            let correct: Bool = false;
+            match outcome {
+                Semantics.Outcome.Created(v) => { correct = kind == 1 && row_equals(&v,row); },
+                Semantics.Outcome.Applied(v) => { correct = kind == 2 && row_equals(&v,row); },
+                Semantics.Outcome.Fresh(v) => { correct = kind == 3 && row_equals(&v,row); },
+                Semantics.Outcome.Replay(v) => { correct = kind == 4 && row_equals(&v,row); },
+                Semantics.Outcome.Rejected(f) => { correct = kind == 5 && failure(&f,failure_kind,label); },
+                Semantics.Outcome.CommitUnknown => { correct = kind == 6; }
+            }
+            return SelftestSupport.expect(correct,"abstract observation outcome or row mismatch");
+        }
+    }
+}
+pub fn created(result: Result[Semantics.Observation,Semantics.Failure], committed: Bool) -> Int {
+    match result {
+        Result.Ok(observation) => { return SelftestSupport.expect(observation.committed == committed,"create commit flag"); },
+        Result.Err(f) => { return fail[Int]("expected successful create"); }
+    }
+}
+pub fn denied(result: Result[Semantics.Observation,Semantics.Failure], kind: Int) -> Int {
+    match result {
+        Result.Ok(observation) => { return fail[Int]("forbidden create succeeded"); },
+        Result.Err(f) => { return SelftestSupport.expect(failure(&f,kind,""),"wrong create failure"); }
+    }
+}
+pub fn expression(program: &Ast.Program, function_index: Int, kind: Int, n: Int, label: &Bytes) -> Int {
+    let env: Seq[Semantics.Slot] = seq[Semantics.Slot](0);
+    match Semantics.expression(program,&at(program.functions,function_index).body,&env) {
+        Result.Err(f) => { return SelftestSupport.expect(kind < 0 && failure(&f,-kind,label),"wrong expression failure or evaluation order"); },
+        Result.Ok(v) => {
+            let correct: Bool = false;
+            match v {
+                Semantics.Value.Scalar(x) => { correct = kind == 1 && x == n; },
+                Semantics.Value.Boolean(x) => { correct = kind == 2 && x == (n != 0); },
+                Semantics.Value.Variant(x) => { correct = false; }
+            }
+            return SelftestSupport.expect(correct,"wrong expression model value");
+        }
+    }
+}
+pub fn variant(program: &Ast.Program, index: Int, ty: &Bytes, case_name: &Bytes) -> Int {
+    let env: Seq[Semantics.Slot] = seq[Semantics.Slot](0);
+    match Semantics.expression(program,&at(program.functions,index).body,&env) {
+        Result.Err(f) => { return fail[Int]("nullary enum expression rejected"); },
+        Result.Ok(value) => {
+            match value {
+                Semantics.Value.Variant(v) => {
+                    let nullary: Bool = false;
+                    match v.payload { Option.None => { nullary = true; }, Option.Some(n) => {} }
+                    return SelftestSupport.expect(equal(&v.ty,ty) && equal(&v.case_name,case_name) && nullary,"wrong nominal nullary enum case");
+                },
+                Semantics.Value.Scalar(n) => { return fail[Int]("enum collapsed to integer"); },
+                Semantics.Value.Boolean(b) => { return fail[Int]("enum collapsed to Boolean"); }
+            }
+        }
+    }
+}
+pub fn current(state: &Semantics.Durable, table: &Bytes, id: Int, expected: &Seq[Int]) -> Int {
+    for i in 0..length(state.rows) {
+        if equal(&at(state.rows,i).table,table) && at(state.rows,i).id == id {
+            return SelftestSupport.expect(row_equals(&at(state.rows,i).values,expected),"durable current row changed incorrectly");
+        } else {}
+    }
+    return fail[Int]("durable row missing");
+}

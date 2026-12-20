@@ -1,0 +1,105 @@
+module Symbols;
+import "stdlib/buffers.ral";
+
+// slots contain -1 for empty or the stable zero-based symbol ID. starts and
+// sizes are parallel append-only arrays, and pool contains each unique byte
+// string once, including zero-length strings. Load is strictly below 1/2.
+pub record Table {
+    pool: Bytes;
+    starts: Seq[Int];
+    sizes: Seq[Int];
+    slots: Seq[Int];
+    max_entries: Int;
+    text_capacity: Int;
+}
+
+pub fn new(max_entries: Int, text_capacity: Int) -> Table {
+    if max_entries < 0 || text_capacity < 0 {
+        return fail[Table]("negative symbol table capacity");
+    } else {}
+    // Checked arithmetic rejects an unrepresentable slot count. Host seq/
+    // byte builders independently enforce their maximum allocatable sizes.
+    let slot_count: Int = max_entries * 2 + 1;
+    let slots: Seq[Int] = seq[Int](slot_count);
+    for i in 0..slot_count {
+        append_to[Int](&mut slots, -1);
+    }
+    return Table {
+        pool: bytes(text_capacity),
+        starts: seq[Int](max_entries),
+        sizes: seq[Int](max_entries),
+        slots: slots,
+        max_entries: max_entries,
+        text_capacity: text_capacity
+    };
+}
+
+fn checked_range(input: &Bytes, start: Int, count: Int) -> Int {
+    if start < 0 || count < 0 || start > length(input) || count > length(input) - start {
+        return fail[Int]("invalid symbol byte range");
+    } else {}
+    return count;
+}
+
+// Polynomial modulo a fixed prime: each multiply is <= 257000001542, far
+// inside i64. Hash is only a probe hint, NEVER a byte-identity check.
+fn hash_range(input: &Bytes, start: Int, count: Int) -> Int {
+    let hash: Int = count % 1000000007;
+    for i in 0..count {
+        hash = (hash * 257 + get(input, start + i) + 1) % 1000000007;
+    }
+    return hash;
+}
+
+pub fn find(table: &Table, input: &Bytes, start: Int, count: Int) -> Option[Int] {
+    checked_range(input, start, count);
+    let slots_count: Int = length(table.slots);
+    let first: Int = hash_range(input, start, count) % slots_count;
+    for probe in 0..slots_count {
+        let slot: Int = (first + probe) % slots_count;
+        let id: Int = at(table.slots, slot);
+        if id == -1 { return none[Int](); } else {}
+        if Buffers.range_equal(&table.pool, at(table.starts, id), at(table.sizes, id), input, start, count) {
+            return some[Int](id);
+        } else {}
+    }
+    return none[Int]();
+}
+
+pub fn intern(table: &mut Table, input: &Bytes, start: Int, count: Int) -> Int {
+    checked_range(input, start, count);
+    let slots_count: Int = length(table.slots);
+    let first: Int = hash_range(input, start, count) % slots_count;
+    for probe in 0..slots_count {
+        let slot: Int = (first + probe) % slots_count;
+        let id: Int = at(table.slots, slot);
+        if id == -1 {
+            if length(table.starts) >= table.max_entries {
+                return fail[Int]("symbol table entry capacity exhausted");
+            } else {}
+            if count > table.text_capacity - length(table.pool) {
+                return fail[Int]("symbol text capacity exhausted");
+            } else {}
+            let next: Int = length(table.starts);
+            let offset: Int = length(table.pool);
+            Buffers.append_range(&mut table.pool, input, start, count);
+            append_to[Int](&mut table.starts, offset);
+            append_to[Int](&mut table.sizes, count);
+            set_at[Int](&mut table.slots, slot, next);
+            return next;
+        } else {}
+        if Buffers.range_equal(&table.pool, at(table.starts, id), at(table.sizes, id), input, start, count) {
+            return id;
+        } else {}
+    }
+    return fail[Int]("symbol table probe capacity exhausted");
+}
+
+// Caller explicitly requests a copy and caps its allocation; find/intern
+// never clone source bytes or the owned pool.
+pub fn text(table: &Table, id: Int, cap: Int) -> Bytes {
+    if id < 0 || id >= length(table.starts) {
+        return fail[Bytes]("invalid symbol ID");
+    } else {}
+    return slice(&table.pool, at(table.starts, id), at(table.sizes, id), cap);
+}

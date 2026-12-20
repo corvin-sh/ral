@@ -1,0 +1,30 @@
+// All three independent checks are evaluated in a pure record constructor.
+type Id = Int[0, 1000];
+type Units = Int[0, 1000];
+type Count = Int[0, 3];
+enum State { Open, Closed }
+record Validation {
+    invalid_id: Bool;
+    insufficient: Bool;
+    closed: Bool;
+}
+fn inspect(id: Id, amount: Units, stock: Units, state: State) -> Validation {
+    Validation {
+        invalid_id: id == 0,
+        insufficient: amount > stock,
+        closed: state == State.Closed
+    }
+}
+fn error_count(report: Validation) -> Count {
+    (if report.invalid_id { 1 } else { 0 }) +
+    (if report.insufficient { 1 } else { 0 }) +
+    (if report.closed { 1 } else { 0 })
+}
+table Checks {
+    stock: Units;
+    failures: Count;
+    state: State;
+    transition attempt(id: Id, amount: Units) {
+        set failures = error_count(inspect(id, amount, row.stock, row.state));
+    }
+}

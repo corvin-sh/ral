@@ -1,0 +1,356 @@
+module CodegenTypes;
+import "compiler/ast.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+pub fn number(value: Int) -> Bytes { return Numbers.format_i64(value,20); }
+pub fn add_number(out: &mut Bytes, value: Int) -> Int {
+    let text: Bytes = number(value);
+    return Buffers.append(&mut out,&text);
+}
+fn normalized(program: &Ast.Program, name: &Ast.Span) -> Int {
+    for i in 0..length(program.normalized) {
+        if at(program.normalized,i).name.start==name.start &&
+            at(program.normalized,i).name.length==name.length {return i;}
+    }
+    return -1;
+}
+pub fn add_name(program: &Ast.Program, out: &mut Bytes, name: &Ast.Span) -> Int {
+    let index: Int = normalized(program,name);
+    if index >= 0 {return Buffers.append(&mut out,&at(program.normalized,index).value);}
+    return Buffers.append_range(&mut out,&program.source,name.start,name.length);
+}
+pub fn name(program: &Ast.Program, span: &Ast.Span) -> Bytes {
+    return Ast.text(program,span,length(program.source));
+}
+pub fn equal_name(program: &Ast.Program, first: &Ast.Span, second: &Ast.Span) -> Bool {
+    let left: Int = normalized(program,first);
+    let right: Int = normalized(program,second);
+    if left>=0 && right>=0 {return equal(&at(program.normalized,left).value,&at(program.normalized,right).value);}
+    if left>=0 {
+        return Buffers.range_equal(&at(program.normalized,left).value,0,length(at(program.normalized,left).value),
+            &program.source,second.start,second.length);
+    }
+    if right>=0 {
+        return Buffers.range_equal(&program.source,first.start,first.length,
+            &at(program.normalized,right).value,0,length(at(program.normalized,right).value));
+    }
+    return Buffers.range_equal(&program.source,first.start,first.length,
+        &program.source,second.start,second.length);
+}
+pub fn is_name(program: &Ast.Program, name: &Ast.Span, literal: &Bytes) -> Bool {
+    let index: Int = normalized(program,name);
+    if index>=0 {return equal(&at(program.normalized,index).value,literal);}
+    return Buffers.range_equal(&program.source,name.start,name.length,literal,0,length(literal));
+}
+pub fn quote(program: &Ast.Program, out: &mut Bytes, span: &Ast.Span) -> Int {
+    let text: Bytes = name(program,span);
+    let quoted: Bytes = Buffers.quote_rust(&text,length(text)*4+16);
+    return Buffers.append(&mut out,&quoted);
+}
+pub fn quoted(program: &Ast.Program, span: &Ast.Span) -> Bytes {
+    let text: Bytes = name(program,span);
+    return Buffers.quote_rust(&text,length(text)*4+16);
+}
+pub fn index_of(program: &Ast.Program, span: &Ast.Span) -> Result[Int,Bytes] {
+    for i in 0..length(program.types) {
+        if equal_name(program,span,&at(program.types,i).name) { return ok[Int,Bytes](i); }
+    }
+    let out: Bytes = bytes(8192);
+    Buffers.append(&mut out,"unknown type "); add_name(program,&mut out,span);
+    return err[Int,Bytes](out);
+}
+pub fn index_text(program: &Ast.Program, text: &Bytes) -> Result[Int,Bytes] {
+    for i in 0..length(program.types) {
+        if is_name(program,&at(program.types,i).name,text) {return ok[Int,Bytes](i);}
+    }
+    let out: Bytes = bytes(8192); Buffers.append(&mut out,"unknown type "); Buffers.append(&mut out,text);
+    return err[Int,Bytes](out);
+}
+fn child(program: &Ast.Program, refname: &Ast.Span, stages: &mut Seq[Int], stack: &mut Seq[Int]) -> Result[Int,Bytes] {
+    if is_name(program,refname,"Bool") {return ok[Int,Bytes](0);}
+    let index: Int = -1;
+    match index_of(program,refname) {Result.Ok(value) => {index=value;},Result.Err(problem) => {return err[Int,Bytes](problem);} }
+    if at(stages,index) == 1 {return err[Int,Bytes]("cyclic type in native value lowering");}
+    if at(stages,index) == 0 {append_to[Int](&mut stack,index);}
+    return ok[Int,Bytes](0);
+}
+fn append_kind(out: &mut Bytes, rendered: &Seq[Bytes], program: &Ast.Program, name: &Ast.Span) -> Result[Int,Bytes] {
+    if is_name(program,name,"Bool") {Buffers.append(&mut out,"Kind::Bool");return ok[Int,Bytes](0);}
+    let idx: Int = -1;
+    match index_of(program,name) {Result.Ok(n)=>{idx=n;},Result.Err(problem)=>{return err[Int,Bytes](problem);} }
+    Buffers.append(&mut out,&at(rendered,idx));
+    return ok[Int,Bytes](0);
+}
+fn append_case(out: &mut Bytes, rendered: &Seq[Bytes], program: &Ast.Program,
+               name: &Ast.Span, payload: &Option[Ast.Span]) -> Result[Int,Bytes] {
+    Buffers.append(&mut out,"Case { name: "); quote(program,&mut out,name);
+    Buffers.append(&mut out,", payload: ");
+    match payload {
+        Option.None => {Buffers.append(&mut out,"None");},
+        Option.Some(ty) => {
+            Buffers.append(&mut out,"Some(&");
+            match append_kind(&mut out,rendered,program,ty) {
+                Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+            }
+            Buffers.append(&mut out,")");
+        }
+    }
+    Buffers.append(&mut out," }");
+    return ok[Int,Bytes](0);
+}
+// A bound derived from actual nominal type edges, not a fixed number of
+// fields/cases per declaration. Shared child edges are counted separately.
+fn graph_budget(program: &Ast.Program) -> Int {
+    let bound: Int = length(program.types)+1;
+    for i in 0..length(program.types) {
+        match at(program.types,i).shape {
+            Ast.TypeShape.Option(item)=>{bound=bound+1;},
+            Ast.TypeShape.Result(pair)=>{bound=bound+2;},
+            Ast.TypeShape.Record(shape)=>{bound=bound+length(shape.fields);},
+            Ast.TypeShape.Variant(cases)=>{bound=bound+length(cases);},
+            Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+            Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+            Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Collection(shape)=>{}
+        }
+    }
+    return bound;
+}
+// Explicit bounded postorder type graph; no Rust parser or helper participates.
+pub fn kind(program: &Ast.Program, root: &Ast.Span) -> Result[Bytes,Bytes] {
+    if is_name(program,root,"Bool") {return ok[Bytes,Bytes]("Kind::Bool");}
+    let first: Int = -1;
+    match index_of(program,root) {Result.Ok(n)=>{first=n;},Result.Err(problem)=>{return err[Bytes,Bytes](problem);} }
+    let count: Int = length(program.types);
+    let stages: Seq[Int] = seq[Int](count);
+    let rendered: Seq[Bytes] = seq[Bytes](count);
+    for i in 0..count {append_to[Int](&mut stages,0);append_to[Bytes](&mut rendered,bytes(0));}
+    let budget: Int = graph_budget(program)*2+4;
+    let stack: Seq[Int] = seq[Int](budget);
+    append_to[Int](&mut stack,first);
+    loop budget {
+        if length(stack) == 0 {break;}
+        let current: Int = at(stack,length(stack)-1);
+        if at(stages,current) == 2 {let dropped: Int = pop[Int](&mut stack);}
+        else if at(stages,current) == 0 {
+            set_at[Int](&mut stages,current,1);
+            match at(program.types,current).shape {
+                Ast.TypeShape.Option(ty) => {match child(program,ty,&mut stages,&mut stack) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }},
+                Ast.TypeShape.Result(pair) => {
+                    match child(program,&pair.ok_type,&mut stages,&mut stack) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+                    match child(program,&pair.err_type,&mut stages,&mut stack) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+                },
+                Ast.TypeShape.Record(record) => {
+                    for f in 0..length(record.fields) {
+                        match child(program,&at(record.fields,f).ty,&mut stages,&mut stack) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+                    }
+                },
+                Ast.TypeShape.Variant(cases) => {
+                    for c in 0..length(cases) {
+                        match at(cases,c).payload {
+                            Option.Some(ty) => {match child(program,ty,&mut stages,&mut stack) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }},
+                            Option.None => {}
+                        }
+                    }
+                },
+                Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+                Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+                Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Collection(shape)=>{}
+            }
+        } else {
+            let out: Bytes = bytes(length(program.source)*32+4096);
+            match at(program.types,current).shape {
+                Ast.TypeShape.Range(shape) => {
+                    Buffers.append(&mut out,"Kind::Int { min: "); add_number(&mut out,shape.min);
+                    Buffers.append(&mut out,"i64, max: ");add_number(&mut out,shape.max); Buffers.append(&mut out,"i64 }");
+                },
+                Ast.TypeShape.Decimal(shape) => {
+                    Buffers.append(&mut out,"Kind::Decimal { scale: ");add_number(&mut out,shape.scale);
+                    Buffers.append(&mut out,", min: ");add_number(&mut out,shape.min);
+                    Buffers.append(&mut out,"i64, max: ");add_number(&mut out,shape.max);Buffers.append(&mut out,"i64 }");
+                },
+                Ast.TypeShape.BigInt(bits) => {Buffers.append(&mut out,"Kind::BigInt { bits: ");add_number(&mut out,bits);Buffers.append(&mut out," }");},
+                Ast.TypeShape.Text(shape) => {Buffers.append(&mut out,"Kind::Text { max_bytes: ");add_number(&mut out,shape.max_bytes);Buffers.append(&mut out," }");},
+                Ast.TypeShape.Bytes(shape) => {Buffers.append(&mut out,"Kind::Bytes { max_bytes: ");add_number(&mut out,shape.max_bytes);Buffers.append(&mut out," }");},
+                Ast.TypeShape.Enum(cases) => {
+                    Buffers.append(&mut out,"Kind::Enum(&[");
+                    for c in 0..length(cases) {if c > 0 {Buffers.append(&mut out,", ");} quote(program,&mut out,&at(cases,c));}
+                    Buffers.append(&mut out,"])");
+                },
+                Ast.TypeShape.Option(ty) => {
+                    Buffers.append(&mut out,"Kind::Sum(&[Case { name: \"None\", payload: None }, Case { name: \"Some\", payload: Some(&");
+                    match append_kind(&mut out,&rendered,program,ty) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+                    Buffers.append(&mut out,") }])");
+                },
+                Ast.TypeShape.Result(pair) => {
+                    Buffers.append(&mut out,"Kind::Sum(&[Case { name: \"Ok\", payload: Some(&");
+                    match append_kind(&mut out,&rendered,program,&pair.ok_type) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+                    Buffers.append(&mut out,") }, Case { name: \"Err\", payload: Some(&");
+                    match append_kind(&mut out,&rendered,program,&pair.err_type) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+                    Buffers.append(&mut out,") }])");
+                },
+                Ast.TypeShape.Record(record) => {
+                    Buffers.append(&mut out,"Kind::Record { fields: &[");
+                    for f in 0..length(record.fields) {
+                        if f > 0 {Buffers.append(&mut out,",");}
+                        Buffers.append(&mut out,"Field { name: ");quote(program,&mut out,&at(record.fields,f).name);
+                        Buffers.append(&mut out,", kind: ");
+                        match append_kind(&mut out,&rendered,program,&at(record.fields,f).ty) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+                        Buffers.append(&mut out," }");
+                    }
+                    Buffers.append(&mut out,"], check: ");
+                    if length(record.invariants)==0 {Buffers.append(&mut out,"None");}
+                    else {Buffers.append(&mut out,"Some(check_record_");add_number(&mut out,current);Buffers.append(&mut out,")");}
+                    Buffers.append(&mut out," }");
+                },
+                Ast.TypeShape.Variant(cases) => {
+                    Buffers.append(&mut out,"Kind::Sum(&[");
+                    for c in 0..length(cases) {
+                        if c > 0 {Buffers.append(&mut out,",");}
+                        match append_case(&mut out,&rendered,program,&at(cases,c).name,&at(cases,c).payload) {
+                            Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);}
+                        }
+                    }
+                    Buffers.append(&mut out,"])");
+                },
+                Ast.TypeShape.Secret(shape) => {return err[Bytes,Bytes]("Secret cannot cross the typed value boundary");},
+                Ast.TypeShape.Collection(shape) => {return err[Bytes,Bytes]("collection cannot cross the typed value boundary");}
+            }
+            set_at[Bytes](&mut rendered,current,out);
+            set_at[Int](&mut stages,current,2);
+        }
+    }
+    if length(stack)!=0 {return err[Bytes,Bytes]("type graph work budget exceeded");}
+    let result: Bytes = bytes(length(at(rendered,first))+1);
+    Buffers.append(&mut result,&at(rendered,first));
+    return ok[Bytes,Bytes](result);
+}
+pub fn field(program: &Ast.Program, item: &Ast.Field) -> Result[Bytes,Bytes] {
+    let shape: Bytes = bytes(0);
+    match kind(program,&item.ty) {Result.Ok(value)=>{shape=value;},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    let out: Bytes = bytes(length(shape)+item.name.length*4+64);
+    Buffers.append(&mut out,"Field { name: ");quote(program,&mut out,&item.name);
+    Buffers.append(&mut out,", kind: ");Buffers.append(&mut out,&shape);Buffers.append(&mut out," }");
+    return ok[Bytes,Bytes](out);
+}
+pub fn borrowed(program: &Ast.Program, name: &Ast.Span) -> Result[Bool,Bytes] {
+    if is_name(program,name,"Bool") {return ok[Bool,Bytes](false);}
+    let first: Int = -1;
+    match index_of(program,name) {Result.Ok(n)=>{first=n;},Result.Err(e)=>{return err[Bool,Bytes](e);} }
+    let seen: Seq[Int] = seq[Int](length(program.types));
+    for i in 0..length(program.types) {append_to[Int](&mut seen,0);}
+    let budget: Int = graph_budget(program);
+    let work: Seq[Int] = seq[Int](budget);
+    append_to[Int](&mut work,first);
+    let cursor: Int = 0;
+    loop budget {
+        if cursor >= length(work) {break;}
+        let id: Int = at(work,cursor);cursor=cursor+1;
+        if at(seen,id)==0 {
+            set_at[Int](&mut seen,id,1);
+            match at(program.types,id).shape {
+                Ast.TypeShape.Text(shape) => {return ok[Bool,Bytes](true);},
+                Ast.TypeShape.Bytes(shape) => {return ok[Bool,Bytes](true);},
+                Ast.TypeShape.Record(shape) => {
+                    for f in 0..length(shape.fields) {
+                        if !is_name(program,&at(shape.fields,f).ty,"Bool") {
+                            match index_of(program,&at(shape.fields,f).ty) {
+                                Result.Ok(next)=>{append_to[Int](&mut work,next);},Result.Err(e)=>{return err[Bool,Bytes](e);}
+                            }
+                        }
+                    }
+                },
+                Ast.TypeShape.Option(ty) => {if !is_name(program,ty,"Bool") {
+                    match index_of(program,ty) {Result.Ok(next)=>{append_to[Int](&mut work,next);},Result.Err(e)=>{return err[Bool,Bytes](e);} }
+                }},
+                Ast.TypeShape.Result(pair) => {
+                    if !is_name(program,&pair.ok_type,"Bool") {match index_of(program,&pair.ok_type) {Result.Ok(n)=>{append_to[Int](&mut work,n);},Result.Err(e)=>{return err[Bool,Bytes](e);} }}
+                    if !is_name(program,&pair.err_type,"Bool") {match index_of(program,&pair.err_type) {Result.Ok(n)=>{append_to[Int](&mut work,n);},Result.Err(e)=>{return err[Bool,Bytes](e);} }}
+                },
+                Ast.TypeShape.Variant(cases) => {
+                    for c in 0..length(cases) {match at(cases,c).payload {
+                        Option.Some(ty) => {if !is_name(program,ty,"Bool") {match index_of(program,ty) {Result.Ok(n)=>{append_to[Int](&mut work,n);},Result.Err(e)=>{return err[Bool,Bytes](e);} }}},
+                        Option.None => {}
+                    }}
+                },
+                Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+                Ast.TypeShape.Secret(shape)=>{},Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Collection(shape)=>{}
+            }
+        }
+    }
+    if cursor != length(work) {return err[Bool,Bytes]("borrowed type traversal exceeded budget");}
+    return ok[Bool,Bytes](false);
+}
+pub fn rust_type(program: &Ast.Program, name: &Ast.Span) -> Result[Bytes,Bytes] {
+    if is_name(program,name,"Bool") {return ok[Bytes,Bytes]("i64");}
+    let index: Int = -1;
+    match index_of(program,name) {Result.Ok(n)=>{index=n;},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    let out: Bytes = bytes(8192);
+    match at(program.types,index).shape {
+        Ast.TypeShape.Record(shape) => {Buffers.append(&mut out,"R");add_number(&mut out,index);},
+        Ast.TypeShape.Text(shape) => {Buffers.append(&mut out,"S");add_number(&mut out,index);Buffers.append(&mut out,"<'a>");return ok[Bytes,Bytes](out);},
+        Ast.TypeShape.Bytes(shape) => {Buffers.append(&mut out,"S");add_number(&mut out,index);Buffers.append(&mut out,"<'a>");return ok[Bytes,Bytes](out);},
+        Ast.TypeShape.Option(shape) => {Buffers.append(&mut out,"U");add_number(&mut out,index);},
+        Ast.TypeShape.Result(shape) => {Buffers.append(&mut out,"U");add_number(&mut out,index);},
+        Ast.TypeShape.Variant(shape) => {Buffers.append(&mut out,"U");add_number(&mut out,index);},
+        Ast.TypeShape.BigInt(bits) => {Buffers.append(&mut out,"BigInt<");add_number(&mut out,(bits+63)/64);Buffers.append(&mut out,">");return ok[Bytes,Bytes](out);},
+        Ast.TypeShape.Secret(shape) => {return err[Bytes,Bytes]("Secret cannot enter ordinary Rust value lowering");},
+        Ast.TypeShape.Collection(shape) => {
+            Buffers.append(&mut out,"ral_runtime::collection::");
+            if shape.kind==1 {Buffers.append(&mut out,"Seq");}
+            else if shape.kind==2 {Buffers.append(&mut out,"Set");}
+            else {Buffers.append(&mut out,"Map");}
+            Buffers.append(&mut out,"<");add_number(&mut out,shape.capacity);
+            if shape.kind==1 {
+                let key: Int = -1;
+                match index_of(program,&shape.key) {Result.Ok(n)=>{key=n;},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+                match at(program.types,key).shape {
+                    Ast.TypeShape.Record(record) => {Buffers.append(&mut out,", (i64, i64, i64)");},
+                    Ast.TypeShape.Range(record)=>{},Ast.TypeShape.Decimal(record)=>{},Ast.TypeShape.BigInt(bits)=>{},
+                    Ast.TypeShape.Text(record)=>{},Ast.TypeShape.Bytes(record)=>{},Ast.TypeShape.Secret(record)=>{},
+                    Ast.TypeShape.Enum(record)=>{},Ast.TypeShape.Option(record)=>{},Ast.TypeShape.Result(record)=>{},
+                    Ast.TypeShape.Collection(record)=>{},Ast.TypeShape.Variant(record)=>{}
+                }
+            }
+            Buffers.append(&mut out,">");return ok[Bytes,Bytes](out);
+        },
+        Ast.TypeShape.Range(shape)=>{return ok[Bytes,Bytes]("i64");},
+        Ast.TypeShape.Decimal(shape)=>{return ok[Bytes,Bytes]("i64");},
+        Ast.TypeShape.Enum(shape)=>{return ok[Bytes,Bytes]("i64");}
+    }
+    match borrowed(program,name) {
+        Result.Ok(yes)=>{if yes {Buffers.append(&mut out,"<'a>");}},
+        Result.Err(e)=>{return err[Bytes,Bytes](e);}
+    }
+    return ok[Bytes,Bytes](out);
+}
+pub fn typed(program: &Ast.Program, name: &Ast.Span) -> Result[Bool,Bytes] {
+    if is_name(program,name,"Bool") {return ok[Bool,Bytes](false);}
+    let index: Int = -1;
+    match index_of(program,name) {Result.Ok(n)=>{index=n;},Result.Err(e)=>{return err[Bool,Bytes](e);} }
+    match at(program.types,index).shape {
+        Ast.TypeShape.Range(shape)=>{return ok[Bool,Bytes](false);},
+        Ast.TypeShape.Enum(cases)=>{return ok[Bool,Bytes](false);},
+        Ast.TypeShape.Collection(shape)=>{return err[Bool,Bytes]("collection cannot cross the typed value boundary");},
+        Ast.TypeShape.Secret(shape)=>{return err[Bool,Bytes]("Secret cannot cross the typed value boundary");},
+        Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},Ast.TypeShape.Text(shape)=>{},
+        Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Option(shape)=>{},Ast.TypeShape.Result(shape)=>{},
+        Ast.TypeShape.Record(shape)=>{},Ast.TypeShape.Variant(shape)=>{}
+    }
+    return ok[Bool,Bytes](true);
+}
+pub fn typed_table(program: &Ast.Program, table: &Ast.Table) -> Result[Bool,Bytes] {
+    for i in 0..length(table.fields) {
+        match typed(program,&at(table.fields,i).ty) {
+            Result.Ok(yes)=>{if yes {return ok[Bool,Bytes](true);}},Result.Err(e)=>{return err[Bool,Bytes](e);}
+        }
+    }
+    for a in 0..length(table.transitions) {
+        for i in 0..length(at(table.transitions,a).params) {
+            match typed(program,&at(at(table.transitions,a).params,i).ty) {
+                Result.Ok(yes)=>{if yes {return ok[Bool,Bytes](true);}},Result.Err(e)=>{return err[Bool,Bytes](e);}
+            }
+        }
+    }
+    return ok[Bool,Bytes](false);
+}

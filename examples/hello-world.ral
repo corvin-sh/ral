@@ -1,0 +1,13 @@
+// The smallest RAL program: one table with one closed enum field and one
+// transition that sets it. `ralc build` turns it into an HTTP + SQLite service:
+// POST /Greeting/ID creates a row, POST /Greeting/ID/hello runs the transition.
+// Start here, then read inventory.ral.
+enum Message { Empty, HelloWorld }
+
+table Greeting {
+    message: Message;
+
+    transition hello() {
+        set message = Message.HelloWorld;
+    }
+}

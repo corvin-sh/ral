@@ -1,0 +1,12 @@
+module Encoding;
+
+pub fn hex(input: &Bytes) -> Bytes {
+    let alphabet: Bytes = "0123456789abcdef";
+    let result: Bytes = bytes(length(input) * 2);
+    for i in 0..length(input) {
+        let value: Int = get(input, i);
+        push_to(&mut result, get(alphabet, value / 16));
+        push_to(&mut result, get(alphabet, value % 16));
+    }
+    return result;
+}

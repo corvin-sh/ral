@@ -1,0 +1,2293 @@
+module CoreBackend;
+import "compiler/coreast.ral";
+import "compiler/corebackendtypes.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+record Local { name: CoreAst.Span; ty: CoreBackendTypes.Ty; borrowed: Bool; mutable: Bool; }
+record Moved { slot: Int; path: Bytes; }
+record Loan { slot: Int; path: Bytes; mode: Int; }
+record LocalPath { slot: Int; fields: Seq[CoreAst.Span]; }
+record Value { ty: CoreBackendTypes.Ty; code: Bytes; borrowed: Bool; }
+record ExprFrame { index: Int; borrow: Bool; stage: Int; base: Int; call_arg: Bool; }
+record StmtFrame { block: Int; before: Int; ctl: Seq[Int]; snapshot: Seq[Int]; left: Seq[Int]; snapshot_moves: Seq[Moved]; left_moves: Seq[Moved]; scrut: CoreBackendTypes.Ty; scrut_borrowed: Bool; }
+record Edge { source: Int; target: Int; }
+record GraphFrame { node: Int; cursor: Int; }
+record TypeWalk { owner: Int; index: Int; }
+
+fn put(out: &mut Bytes, text: &Bytes) -> Int { return append_bytes_to(&mut out,text,0,length(text)); }
+fn put_number(out: &mut Bytes, value: Int) -> Int {
+    let n: Bytes = Numbers.format_i64(value, 24);
+    return put(&mut out, &n);
+}
+fn name(unit: &CoreAst.Module, parts: &CoreAst.Name) -> Bytes { return CoreBackendTypes.name(unit, parts); }
+fn text(unit: &CoreAst.Module, span: &CoreAst.Span) -> Bytes { return slice(&unit.source,span.start,span.length,span.length); }
+fn primitive(kind: Int) -> CoreBackendTypes.Ty { return CoreBackendTypes.primitive(kind); }
+fn args_size(args: &Seq[Value]) -> Int {
+    let cap: Int = length(args) * 4 + 256;
+    for i in 0..length(args) { cap = cap + length(&at(args,i).code); }
+    return cap;
+}
+fn local_index(unit: &CoreAst.Module, locals: &Seq[Local], name: &CoreAst.Span) -> Int {
+    for i in 0..length(locals) {
+        if CoreBackendTypes.eq_span(unit, name, unit, &at(locals, i).name) { return i; } else {}
+    }
+    return -1;
+}
+fn overlaps(left: &Bytes, right: &Bytes) -> Bool {
+    let common: Int = length(left);
+    if length(left) == 0 || length(right) == 0 { return true; } else {}
+    if length(right) < common { common = length(right); } else {}
+    if !Buffers.range_equal(left,0,common,right,0,common) { return false; } else {}
+    if length(left) == length(right) { return true; } else {}
+    if length(left) > length(right) { return get(left,common) == 46; } else {}
+    return get(right,common) == 46;
+}
+fn moved_overlap(moved: &Seq[Moved], slot: Int, path: &Bytes) -> Bool {
+    for i in 0..length(moved) {
+        if at(moved,i).slot == slot && overlaps(&at(moved,i).path,path) { return true; } else {}
+    }
+    return false;
+}
+fn moved_any(moved: &Seq[Moved], slot: Int) -> Bool {
+    for i in 0..length(moved) { if at(moved,i).slot == slot { return true; } else {} }
+    return false;
+}
+fn copy_moves(moved: &Seq[Moved]) -> Seq[Moved] {
+    let out: Seq[Moved] = seq[Moved](length(moved) + 32);
+    for i in 0..length(moved) {
+        let path: Bytes = slice(&at(moved,i).path,0,length(&at(moved,i).path),length(&at(moved,i).path));
+        append_to[Moved](&mut out,Moved {slot:at(moved,i).slot,path:path});
+    }
+    return out;
+}
+fn restore_moves(moved: &mut Seq[Moved], snapshot: &Seq[Moved]) -> Int {
+    truncate[Moved](&mut moved,0);
+    for i in 0..length(snapshot) {
+        let path: Bytes = slice(&at(snapshot,i).path,0,length(&at(snapshot,i).path),length(&at(snapshot,i).path));
+        append_to[Moved](&mut moved,Moved {slot:at(snapshot,i).slot,path:path});
+    }
+    return length(moved);
+}
+fn clear_moves(moved: &mut Seq[Moved], slot: Int) -> Int {
+    let retained: Seq[Moved] = seq[Moved](length(moved));
+    loop length(moved) + 1 {
+        if length(moved) == 0 { break; } else {}
+        let entry: Moved = pop[Moved](&mut moved);
+        if entry.slot != slot { append_to[Moved](&mut retained,entry); } else {}
+    }
+    loop length(&retained) + 1 {
+        if length(&retained) == 0 { break; } else {}
+        append_to[Moved](&mut moved,pop[Moved](&mut retained));
+    }
+    return length(moved);
+}
+fn moves_subset(after: &Seq[Moved], before: &Seq[Moved], count: Int) -> Bool {
+    for i in 0..length(after) {
+        if at(after,i).slot < count {
+            let found: Bool = false;
+            for j in 0..length(before) {
+                if at(after,i).slot == at(before,j).slot &&
+                    equal(&at(after,i).path,&at(before,j).path) { found = true; break; } else {}
+            }
+            if !found { return false; } else {}
+        } else {}
+    }
+    return true;
+}
+fn local_path(unit: &CoreAst.Module, locals: &Seq[Local], expr: Int) -> LocalPath {
+    let reversed: Seq[CoreAst.Span] = seq[CoreAst.Span](128);
+    let at_expr: Int = expr;
+    loop 128 {
+        match at(&unit.expressions,at_expr).kind {
+            CoreAst.ExprKind.Variable(n) => {
+                let fields: Seq[CoreAst.Span] = seq[CoreAst.Span](length(&reversed));
+                loop length(&reversed) + 1 {
+                    if length(&reversed) == 0 { break; } else {}
+                    append_to[CoreAst.Span](&mut fields,pop[CoreAst.Span](&mut reversed));
+                }
+                return LocalPath {slot:local_index(unit,locals,n),fields:fields};
+            },
+            CoreAst.ExprKind.Field(f) => {
+                append_to[CoreAst.Span](&mut reversed,CoreAst.Span {
+                    start:f.field.start,length:f.field.length,line:f.field.line
+                });
+                at_expr = f.value.index;
+            },
+            CoreAst.ExprKind.Case(c) => {
+                if length(&c.name.parts) == 1 {
+                    match c.payload {
+                        Option.None => {
+                            append_to[CoreAst.Span](&mut reversed,CoreAst.Span {
+                                start:c.member.start,length:c.member.length,line:c.member.line
+                            });
+                            let fields: Seq[CoreAst.Span] = seq[CoreAst.Span](length(&reversed));
+                            loop length(&reversed) + 1 {
+                                if length(&reversed) == 0 { break; } else {}
+                                append_to[CoreAst.Span](&mut fields,pop[CoreAst.Span](&mut reversed));
+                            }
+                            return LocalPath {slot:local_index(unit,locals,&at(&c.name.parts,0)),fields:fields};
+                        }, Option.Some(_) => {}
+                    }
+                } else {}
+                return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)};
+            },
+            CoreAst.ExprKind.Integer(_) => { return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)}; },
+            CoreAst.ExprKind.Boolean(_) => { return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)}; },
+            CoreAst.ExprKind.Text(_) => { return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)}; },
+            CoreAst.ExprKind.Borrow(_) => { return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)}; },
+            CoreAst.ExprKind.Record(_) => { return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)}; },
+            CoreAst.ExprKind.Call(_) => { return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)}; },
+            CoreAst.ExprKind.Unary(_) => { return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)}; },
+            CoreAst.ExprKind.Binary(_) => { return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)}; }
+        }
+    }
+    return LocalPath {slot:-1,fields:seq[CoreAst.Span](0)};
+}
+fn clear_scoped_moves(moved: &mut Seq[Moved], cutoff: Int) -> Int {
+    let retained: Seq[Moved] = seq[Moved](length(moved));
+    loop length(moved) + 1 {
+        if length(moved) == 0 { break; } else {}
+        let entry: Moved = pop[Moved](&mut moved);
+        if entry.slot < cutoff { append_to[Moved](&mut retained,entry); } else {}
+    }
+    loop length(&retained) + 1 {
+        if length(&retained) == 0 { break; } else {}
+        append_to[Moved](&mut moved,pop[Moved](&mut retained));
+    }
+    return length(moved);
+}
+fn merge_moves(target: &mut Seq[Moved], other: &Seq[Moved], cutoff: Int) -> Int {
+    for i in 0..length(other) {
+        if at(other,i).slot < cutoff {
+            let found: Bool = false;
+            for j in 0..length(target) {
+                if at(target,j).slot == at(other,i).slot &&
+                    equal(&at(target,j).path,&at(other,i).path) { found = true; break; } else {}
+            }
+            if !found {
+                let path: Bytes = slice(&at(other,i).path,0,length(&at(other,i).path),length(&at(other,i).path));
+                append_to[Moved](&mut target,Moved {slot:at(other,i).slot,path:path});
+            } else {}
+        } else {}
+    }
+    return length(target);
+}
+fn copy_ty(ty: &CoreBackendTypes.Ty) -> CoreBackendTypes.Ty {
+    let code: Bytes = slice(&ty.code,0,length(&ty.code),length(&ty.code));
+    let first: Bytes = slice(&ty.first,0,length(&ty.first),length(&ty.first));
+    let second: Bytes = slice(&ty.second,0,length(&ty.second),length(&ty.second));
+    return CoreBackendTypes.Ty {
+        code:code,kind:ty.kind,owner:ty.owner,declaration:ty.declaration,
+        first:first,second:second
+    };
+}
+fn copy_value_ty(value: &Value) -> CoreBackendTypes.Ty { return copy_ty(&value.ty); }
+fn is_borrow_expr(unit: &CoreAst.Module, index: Int) -> Int {
+    match at(&unit.expressions, index).kind {
+        CoreAst.ExprKind.Borrow(borrowed) => { if borrowed.mutable { return 2; } else { return 1; } },
+        CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {},
+        CoreAst.ExprKind.Text(_) => {}, CoreAst.ExprKind.Variable(_) => {},
+        CoreAst.ExprKind.Field(_) => {}, CoreAst.ExprKind.Record(_) => {},
+        CoreAst.ExprKind.Call(_) => {}, CoreAst.ExprKind.Case(_) => {},
+        CoreAst.ExprKind.Unary(_) => {}, CoreAst.ExprKind.Binary(_) => {}
+    }
+    return 0;
+}
+fn type_of(units: &Seq[CoreAst.Module], owner: Int, index: Int) -> Result[CoreBackendTypes.Ty,Bytes] {
+    return CoreBackendTypes.from_type(units, owner, index);
+}
+fn path_name(unit: &CoreAst.Module, path: &LocalPath) -> Bytes {
+    let capacity: Int = length(&path.fields) + 1;
+    for i in 0..length(&path.fields) { capacity = capacity + at(&path.fields,i).length; }
+    let out: Bytes = bytes(capacity);
+    for i in 0..length(&path.fields) {
+        if i > 0 { put(&mut out,&"."); } else {}
+        let part: Bytes = text(unit,&at(&path.fields,i));
+        put(&mut out,&part);
+    }
+    return out;
+}
+// Effects are source-derived facts for downstream analysis, not a proof of
+// the host operation or of failure/IO behavior. Identifier bytes are ASCII
+// [A-Za-z_][A-Za-z0-9_]* by CoreLex, so no escaping is necessary.
+fn effect_place(unit: &CoreAst.Module, locals: &Seq[Local], expr: Int) -> Bytes {
+    let source: Int = expr;
+    match at(&unit.expressions,source).kind {
+        CoreAst.ExprKind.Borrow(b) => { source = b.value.index; },
+        CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {},
+        CoreAst.ExprKind.Text(_) => {}, CoreAst.ExprKind.Variable(_) => {},
+        CoreAst.ExprKind.Field(_) => {}, CoreAst.ExprKind.Record(_) => {},
+        CoreAst.ExprKind.Call(_) => {}, CoreAst.ExprKind.Case(_) => {},
+        CoreAst.ExprKind.Unary(_) => {}, CoreAst.ExprKind.Binary(_) => {}
+    }
+    let path: LocalPath = local_path(unit,locals,source);
+    let out: Bytes = bytes(length(&unit.source) + 32);
+    if path.slot < 0 { return out; } else {}
+    let root: Bytes = text(unit,&at(locals,path.slot).name);
+    put(&mut out,&root);
+    if length(&path.fields) != 0 {
+        put(&mut out,&".");
+        let suffix: Bytes = path_name(unit,&path);
+        put(&mut out,&suffix);
+    } else {}
+    return out;
+}
+fn effect_prefix(unit: &CoreAst.Module, function_name: &Bytes, extra: Int) -> Bytes {
+    let out: Bytes = bytes(length(function_name) + unit.name.length + extra + 96);
+    put(&mut out,&"/* ral.effects.v2 fn=");
+    let module_name: Bytes = text(unit,&unit.name);
+    put(&mut out,&module_name); put(&mut out,&"."); put(&mut out,function_name);
+    return out;
+}
+fn effect_write(unit: &CoreAst.Module, function_name: &Bytes, op: &Bytes,
+    target: &Bytes, code: &Bytes) -> Bytes {
+    let out: Bytes = effect_prefix(unit,function_name,length(op)+length(target)+length(code));
+    put(&mut out,&" write="); put(&mut out,op);
+    put(&mut out,&" dst="); put(&mut out,target);
+    put(&mut out,&" */ "); put(&mut out,code);
+    return out;
+}
+fn project_local(units: &Seq[CoreAst.Module], unit: Int, path: &LocalPath,
+    borrow: Bool, locals: &Seq[Local], live: &Seq[Int],
+    moved: &mut Seq[Moved]) -> Result[Value,Bytes] {
+    if path.slot < 0 || length(&path.fields) == 0 { return error_value(&"field access requires a named record path"); } else {}
+    if at(live,path.slot) == 0 { return error_value(&"use after move"); } else {}
+    let name: Bytes = path_name(&at(units,unit),path);
+    if moved_overlap(&moved,path.slot,&name) { return error_value(&"use after move"); } else {}
+    let ty: CoreBackendTypes.Ty = copy_ty(&at(locals,path.slot).ty);
+    for i in 0..length(&path.fields) {
+        let field_name: Bytes = text(&at(units,unit),&at(&path.fields,i));
+        if ty.kind == 4 {
+            if equal(&field_name,&"status") { ty = primitive(1); }
+            else if equal(&field_name,&"stdout") || equal(&field_name,&"stderr") { ty = primitive(3); }
+            else { return error_value(&"unknown Process field"); }
+        } else if ty.kind == 8 {
+            if !CoreBackendTypes.nominal_record(units,&ty) {
+                return error_value(&"field access requires record");
+            } else {}
+            let found: Int = -1;
+            for j in 0..length(&at(&at(units,ty.owner).records,ty.declaration).fields) {
+                if CoreBackendTypes.eq_span(&at(units,unit),&at(&path.fields,i),
+                    &at(units,ty.owner),&at(&at(&at(units,ty.owner).records,ty.declaration).fields,j).name) {
+                    found = j; break;
+                } else {}
+            }
+            if found < 0 { return error_value(&"unknown field"); } else {}
+            match type_of(units,ty.owner,at(&at(&at(units,ty.owner).records,ty.declaration).fields,found).ty.index) {
+                Result.Err(e) => { return err[Value,Bytes](e); },
+                Result.Ok(resolved) => { ty = resolved; }
+            }
+        } else { return error_value(&"field access requires record"); }
+    }
+    if !CoreBackendTypes.scalar(&ty) && !borrow {
+        if at(locals,path.slot).borrowed { return error_value(&"cannot move borrowed record field"); } else {}
+        let saved: Bytes = slice(&name,0,length(&name),length(&name));
+        append_to[Moved](&mut moved,Moved {slot:path.slot,path:saved});
+    } else {}
+    let plain: Bytes = bytes(at(locals,path.slot).name.length + length(&name) + length(&path.fields) * 3 + 16);
+    put(&mut plain,&"v_");
+    let local_name: Bytes = text(&at(units,unit),&at(locals,path.slot).name);
+    put(&mut plain,&local_name);
+    for i in 0..length(&path.fields) {
+        put(&mut plain,&".f_");
+        let field_name: Bytes = text(&at(units,unit),&at(&path.fields,i));
+        put(&mut plain,&field_name);
+    }
+    let is_borrowed: Bool = !CoreBackendTypes.scalar(&ty) && borrow;
+    if is_borrowed {
+        let code: Bytes = bytes(length(&plain) + 4);
+        put(&mut code,&"&("); put(&mut code,&plain); put(&mut code,&")");
+        return ok[Value,Bytes](Value {ty:ty,code:code,borrowed:true});
+    } else {}
+    return ok[Value,Bytes](Value {ty:ty,code:plain,borrowed:false});
+}
+
+fn assignment_field(units: &Seq[CoreAst.Module], unit: Int, target: Int,
+    locals: &Seq[Local], live: &Seq[Int], moved: &mut Seq[Moved]) -> Result[Value,Bytes] {
+    match at(&at(units,unit).expressions,target).kind {
+        CoreAst.ExprKind.Field(_) => {},
+        CoreAst.ExprKind.Integer(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Boolean(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Text(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Variable(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Borrow(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Record(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Call(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Case(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Unary(_) => { return error_value(&"field assignment requires a named record field"); },
+        CoreAst.ExprKind.Binary(_) => { return error_value(&"field assignment requires a named record field"); }
+    }
+    let path: LocalPath = local_path(&at(units,unit),locals,target);
+    if path.slot < 0 || length(&path.fields) == 0 {
+        return error_value(&"field assignment requires a named record field");
+    } else {}
+    if at(live,path.slot) == 0 { return error_value(&"use after move"); } else {}
+    if at(&locals,path.slot).borrowed && !at(&locals,path.slot).mutable {
+        return error_value(&"cannot assign through shared borrow");
+    } else {}
+    let resolved: CoreBackendTypes.Ty = copy_ty(&at(&locals,path.slot).ty);
+    for i in 0..length(&path.fields) {
+        if !CoreBackendTypes.nominal_record(units,&resolved) {
+            return error_value(&"field assignment requires record");
+        } else {}
+        let found: Int = -1;
+        for j in 0..length(&at(&at(units,resolved.owner).records,resolved.declaration).fields) {
+            if CoreBackendTypes.eq_span(&at(units,unit),&at(&path.fields,i),
+                &at(units,resolved.owner),
+                &at(&at(&at(units,resolved.owner).records,resolved.declaration).fields,j).name) {
+                found = j; break;
+            } else {}
+        }
+        if found < 0 { return error_value(&"unknown field"); } else {}
+        match type_of(units,resolved.owner,
+            at(&at(&at(units,resolved.owner).records,resolved.declaration).fields,found).ty.index) {
+            Result.Ok(field_ty) => { resolved = field_ty; },
+            Result.Err(e) => { return err[Value,Bytes](e); }
+        }
+    }
+    if !CoreBackendTypes.scalar(&resolved) {
+        return error_value(&"field assignment requires Int or Bool");
+    } else {}
+    return project_local(units,unit,&path,true,locals,live,moved);
+}
+
+fn borrow_code(unit: &CoreAst.Module, locals: &Seq[Local], live: &Seq[Int],
+    moved: &Seq[Moved], index: Int, mutable: Bool, child: &Value) -> Result[Bytes,Bytes] {
+    let code: Bytes = bytes(length(&child.code) + 64);
+    if mutable {
+        match at(&unit.expressions,index).kind {
+            CoreAst.ExprKind.Variable(_) => {}, CoreAst.ExprKind.Field(_) => {},
+            CoreAst.ExprKind.Integer(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); },
+            CoreAst.ExprKind.Boolean(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); },
+            CoreAst.ExprKind.Text(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); },
+            CoreAst.ExprKind.Borrow(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); },
+            CoreAst.ExprKind.Record(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); },
+            CoreAst.ExprKind.Call(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); },
+            CoreAst.ExprKind.Case(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); },
+            CoreAst.ExprKind.Unary(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); },
+            CoreAst.ExprKind.Binary(_) => { return err[Bytes,Bytes]("&mut requires a live variable or direct record field"); }
+        }
+        let path: LocalPath = local_path(unit,locals,index);
+        if path.slot < 0 { return err[Bytes,Bytes]("&mut requires a live variable or named record field"); } else {}
+        if at(live,path.slot) == 0 || (at(locals,path.slot).borrowed && !at(locals,path.slot).mutable) {
+            return err[Bytes,Bytes]("exclusive borrow of unavailable variable");
+        } else {}
+        if length(&path.fields) == 0 && moved_any(moved,path.slot) {
+            return err[Bytes,Bytes]("exclusive borrow of unavailable variable");
+        } else {}
+        if length(&path.fields) != 0 {
+            let key: Bytes = path_name(unit,&path);
+            if moved_overlap(moved,path.slot,&key) {
+                return err[Bytes,Bytes]("exclusive borrow of unavailable record field");
+            } else {}
+        } else {}
+        put(&mut code,&"&mut ");
+        if at(locals,path.slot).borrowed {
+            if length(&path.fields) == 0 { put(&mut code,&"*"); } else { put(&mut code,&"(*"); }
+        } else {}
+        put(&mut code,&"v_");
+        let root_name: Bytes = text(unit,&at(locals,path.slot).name);
+        put(&mut code,&root_name);
+        if at(locals,path.slot).borrowed && length(&path.fields) != 0 { put(&mut code,&")"); } else {}
+        for i in 0..length(&path.fields) {
+            put(&mut code,&".f_");
+            let part: Bytes = text(unit,&at(&path.fields,i));
+            put(&mut code,&part);
+        }
+    } else {
+        if !child.borrowed { put(&mut code,&"&"); } else {}
+        put(&mut code,&child.code);
+    }
+    return ok[Bytes,Bytes](code);
+}
+
+fn call_mode(units: &Seq[CoreAst.Module], unit: Int, call: &CoreAst.CallValue, position: Int) -> Int {
+    let target: Bytes = name(&at(units, unit), &call.name);
+    if length(&call.name.parts) != 1 {
+        let owner: Int = CoreBackendTypes.module_for(units, unit, &call.name);
+        if owner >= 0 {
+            let short: CoreAst.Span = CoreBackendTypes.last(&call.name);
+            let function: Int = CoreBackendTypes.function_for(units, owner, unit, &short);
+            if function >= 0 && position < length(&at(&at(units, owner).functions, function).parameters) {
+                return at(&at(&at(units, owner).functions, function).parameters, position).mode;
+            } else {}
+        } else {}
+    } else {}
+    if equal(&target,&"append_bytes_to") {
+        if position == 0 { return 2; }
+        if position == 1 { return 3; }
+        return 0;
+    }
+    if equal(&target, &"length") || equal(&target, &"get") || equal(&target, &"at") ||
+       equal(&target, &"slice") || equal(&target, &"equal") || equal(&target, &"compare") ||
+       equal(&target, &"sha256") || equal(&target, &"write") || equal(&target, &"host_read") ||
+       equal(&target, &"host_read_output") || equal(&target, &"host_write_new") ||
+       equal(&target, &"host_mkdir_new") || equal(&target, &"host_mkdir_parents") ||
+       equal(&target, &"host_run_dir") || equal(&target, &"host_stderr") ||
+       equal(&target, &"host_source_path") || equal(&target, &"host_install_executable") ||
+       equal(&target, &"host_run") || equal(&target, &"fail") {
+        if position == 0 { return 3; } else {}
+        if equal(&target, &"equal") || equal(&target, &"compare") || equal(&target, &"host_write_new") ||
+           equal(&target, &"host_install_executable") || equal(&target, &"host_run") {
+            if position == 1 { return 3; } else {}
+        } else {}
+    } else {}
+    if (equal(&target, &"append_to") || equal(&target, &"set_at") || equal(&target, &"pop") ||
+       equal(&target, &"truncate") || equal(&target, &"push_to")) && position == 0 {
+        return 2;
+    } else {}
+    if length(&call.name.parts) == 1 {
+        let short: CoreAst.Span = CoreBackendTypes.last(&call.name);
+        let function: Int = CoreBackendTypes.function_for(units, unit, unit, &short);
+        if function >= 0 && position < length(&at(&at(units, unit).functions, function).parameters) {
+            // Intrinsic names take precedence over same-named local functions.
+            if !intrinsic(&target) {
+                return at(&at(&at(units, unit).functions, function).parameters, position).mode;
+            } else {}
+        } else {}
+    } else {}
+    return 0;
+}
+fn intrinsic(n: &Bytes) -> Bool {
+    return equal(n,&"bytes") || equal(n,&"read") || equal(n,&"arg") || equal(n,&"arg_count") ||
+        equal(n,&"length") || equal(n,&"get") || equal(n,&"at") || equal(n,&"seq") ||
+        equal(n,&"push") || equal(n,&"append") || equal(n,&"replace") || equal(n,&"append_to") ||
+        equal(n,&"set_at") || equal(n,&"pop") || equal(n,&"truncate") || equal(n,&"push_to") || equal(n,&"append_bytes_to") ||
+        equal(n,&"slice") || equal(n,&"equal") || equal(n,&"compare") || equal(n,&"sha256") ||
+        equal(n,&"write") || equal(n,&"host_stderr") || equal(n,&"host_read") || equal(n,&"host_read_output") ||
+        equal(n,&"host_write_new") || equal(n,&"host_mkdir_new") || equal(n,&"host_mkdir_parents") ||
+        equal(n,&"host_run_dir") || equal(n,&"host_stamp") || equal(n,&"host_self_sha256") ||
+        equal(n,&"host_self_path") || equal(n,&"host_source_root") ||
+        equal(n,&"host_output_root") || equal(n,&"host_source_path") || equal(n,&"host_install_executable") ||
+        equal(n,&"host_run") || equal(n,&"fail") || equal(n,&"some") || equal(n,&"none") ||
+        equal(n,&"ok") || equal(n,&"err");
+}
+fn arg_code(arg: &Value, mode: Int, explicit: Int) -> Result[Bytes,Bytes] {
+    let out: Bytes = bytes(length(&arg.code) + 16);
+    if mode == 0 {
+        if arg.borrowed { return err[Bytes,Bytes]("borrowed argument cannot move"); } else {}
+        put(&mut out, &arg.code);
+    } else if mode == 1 || mode == 2 {
+        if explicit != mode {
+            if mode == 1 && explicit == 0 && arg.borrowed { put(&mut out, &arg.code); }
+            else { return err[Bytes,Bytes]("borrowed parameter requires explicit matching loan"); }
+        } else { put(&mut out, &arg.code); }
+    } else {
+        if explicit == 2 { return err[Bytes,Bytes]("intrinsic requires immutable borrow"); } else {}
+        if !arg.borrowed { put(&mut out, &"&"); } else {}
+        put(&mut out, &arg.code);
+    }
+    return ok[Bytes,Bytes](out);
+}
+fn int_arg(args: &Seq[Value], n: Int) -> Bool { return at(args,n).ty.kind == 1; }
+fn bytes_arg(args: &Seq[Value], n: Int) -> Bool { return at(args,n).ty.kind == 3; }
+fn append_arg(out: &mut Bytes, args: &Seq[Value], position: Int, mode: Int, explicit: Int, tight: Bool) -> Result[Int,Bytes] {
+    match arg_code(&at(args,position),mode,explicit) {
+        Result.Err(e) => { return err[Int,Bytes](e); },
+        Result.Ok(code) => {
+            if position != 0 {
+                if tight { put(&mut out,&","); } else { put(&mut out,&", "); }
+            } else {}
+            put(&mut out,&code);
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+fn append_call_arg(out: &mut Bytes, args: &Seq[Value], position: Int, mode: Int,
+    unit: &CoreAst.Module, expression: Int, locals: &Seq[Local], tight: Bool) -> Result[Int,Bytes] {
+    let explicit: Int = is_borrow_expr(unit,expression);
+    if mode == 2 && explicit == 0 {
+        let path: LocalPath = local_path(unit,locals,expression);
+        if path.slot < 0 || length(&path.fields) != 0 {
+            return err[Int,Bytes]("exclusive forwarding requires an existing mutable parameter");
+        }
+        if !at(locals,path.slot).borrowed || !at(locals,path.slot).mutable {
+            return err[Int,Bytes]("exclusive forwarding requires an existing mutable parameter");
+        }
+        if position != 0 {
+            if tight { put(&mut out,&","); } else { put(&mut out,&", "); }
+        }
+        put(&mut out,&"&mut *"); put(&mut out,&at(args,position).code);
+        return ok[Int,Bytes](0);
+    }
+    return append_arg(&mut out,args,position,mode,explicit,tight);
+}
+fn error_value(message: &Bytes) -> Result[Value,Bytes] {
+    let owned: Bytes = slice(message,0,length(message),length(message));
+    return err[Value,Bytes](owned);
+}
+fn field_value(units: &Seq[CoreAst.Module], unit: Int, field: &CoreAst.Span, base_value: Value, borrow: Bool) -> Result[Value,Bytes] {
+    let ty: CoreBackendTypes.Ty = primitive(1);
+    let field_name: Bytes = text(&at(units, unit), field);
+    if base_value.ty.kind == 4 {
+        if equal(&field_name, &"status") { ty = primitive(1); }
+        else if equal(&field_name,&"stdout") || equal(&field_name,&"stderr") { ty = primitive(3); }
+        else { return error_value(&"unknown Process field"); }
+    } else {
+        if !CoreBackendTypes.nominal_record(units,&base_value.ty) { return error_value(&"field access requires record"); } else {}
+        let owner: Int = base_value.ty.owner;
+        let record: Int = base_value.ty.declaration;
+        if record < 0 || record >= length(&at(units, owner).records) { return error_value(&"field access requires record"); } else {}
+        let found: Int = -1;
+        for i in 0..length(&at(&at(units, owner).records, record).fields) {
+            if CoreBackendTypes.eq_span(&at(units,unit),field,&at(units,owner),&at(&at(&at(units,owner).records,record).fields,i).name) { found = i; break; } else {}
+        }
+        if found < 0 { return error_value(&"unknown field"); } else {}
+        match type_of(units,owner,at(&at(&at(units,owner).records,record).fields,found).ty.index) {
+            Result.Err(e) => { return err[Value,Bytes](e); },
+            Result.Ok(resolved) => { ty = resolved; }
+        }
+    }
+    if !CoreBackendTypes.scalar(&ty) && !borrow {
+        return error_value(&"cannot move non-scalar field from borrowed or temporary record");
+    } else {}
+    let code: Bytes = bytes(length(&base_value.code) + length(&field_name) + 16);
+    if !CoreBackendTypes.scalar(&ty) && borrow { put(&mut code,&"&"); } else {}
+    put(&mut code,&"("); put(&mut code,&base_value.code);
+    put(&mut code,&").f_"); put(&mut code,&field_name);
+    let borrowed: Bool = !CoreBackendTypes.scalar(&ty) && borrow;
+    return ok[Value,Bytes](Value { ty:ty, code:code, borrowed: borrowed });
+}
+
+fn nominal(units: &Seq[CoreAst.Module], unit: Int, parts: &CoreAst.Name, variant: Bool) -> Result[CoreBackendTypes.Ty,Bytes] {
+    let owner: Int = CoreBackendTypes.module_for(units,unit,parts);
+    if owner < 0 { return err[CoreBackendTypes.Ty,Bytes]("unknown module"); } else {}
+    let short: CoreAst.Span = CoreBackendTypes.last(parts);
+    let declaration: Int = -1;
+    if variant { declaration = CoreBackendTypes.variant_for(units,owner,unit,&short); }
+    else { declaration = CoreBackendTypes.record_for(units,owner,unit,&short); }
+    if declaration < 0 {
+        if variant { return err[CoreBackendTypes.Ty,Bytes]("unknown variant"); }
+        else { return err[CoreBackendTypes.Ty,Bytes]("unknown record"); }
+    } else {}
+    if owner != unit {
+        if !CoreBackendTypes.imported(&at(units,unit),&at(units,owner)) {
+            return err[CoreBackendTypes.Ty,Bytes]("private or unimported type");
+        } else {}
+        if variant && !at(&at(units,owner).variants,declaration).public {
+            return err[CoreBackendTypes.Ty,Bytes]("private or unimported variant");
+        } else {}
+        if !variant && !at(&at(units,owner).records,declaration).public {
+            return err[CoreBackendTypes.Ty,Bytes]("private or unimported type");
+        } else {}
+    } else {}
+    let code: Bytes = bytes(at(units,owner).name.length + short.length + 24);
+    put(&mut code,&"crate::m_");
+    let module_name: Bytes = text(&at(units,owner),&at(units,owner).name);
+    put(&mut code,&module_name);
+    put(&mut code,&"::t_");
+    let typename: Bytes = text(&at(units,unit),&short);
+    put(&mut code,&typename);
+    return ok[CoreBackendTypes.Ty,Bytes](CoreBackendTypes.Ty {
+        code:code, kind:8, owner:owner, declaration:declaration, first:"", second:""
+    });
+}
+fn record_value(units: &Seq[CoreAst.Module], unit: Int, record: &CoreAst.RecordValue, args: &Seq[Value]) -> Result[Value,Bytes] {
+    let ty: CoreBackendTypes.Ty = primitive(1);
+    match nominal(units,unit,&record.name,false) {
+        Result.Ok(found) => { ty = found; }, Result.Err(e) => { return err[Value,Bytes](e); }
+    }
+    let declaration: Int = ty.declaration;
+    let owner: Int = ty.owner;
+    if length(&record.fields) != length(&at(&at(units,owner).records,declaration).fields) {
+        return error_value(&"missing or duplicate fields");
+    } else {}
+    let seen: Seq[Int] = seq[Int](length(&record.fields));
+    for i in 0..length(&record.fields) { append_to[Int](&mut seen,0); }
+    let code_capacity: Int = args_size(args) + length(&ty.code) + length(&record.fields) * 8 + 32;
+    for i in 0..length(&record.fields) { code_capacity = code_capacity + at(&record.fields,i).name.length; }
+    let code: Bytes = bytes(code_capacity);
+    put(&mut code,&ty.code); put(&mut code,&" { ");
+    for i in 0..length(&record.fields) {
+        let item: Int = -1;
+        for j in 0..length(&at(&at(units,owner).records,declaration).fields) {
+            if CoreBackendTypes.eq_span(&at(units,unit),&at(&record.fields,i).name,
+                &at(units,owner),&at(&at(&at(units,owner).records,declaration).fields,j).name) { item = j; break; } else {}
+        }
+        if item < 0 { return error_value(&"unknown field"); } else {}
+        if at(&seen,item) != 0 { return error_value(&"duplicate field"); } else {}
+        set_at[Int](&mut seen,item,1);
+        let expected: CoreBackendTypes.Ty = primitive(1);
+        match type_of(units,owner,at(&at(&at(units,owner).records,declaration).fields,item).ty.index) {
+            Result.Ok(found) => { expected = found; }, Result.Err(e) => { return err[Value,Bytes](e); }
+        }
+        if !CoreBackendTypes.same(&at(args,i).ty,&expected) { return error_value(&"type mismatch in record field"); } else {}
+        if at(args,i).borrowed { return error_value(&"cannot store borrowed field"); } else {}
+        if i != 0 { put(&mut code,&", "); } else {}
+        put(&mut code,&"f_");
+        let fieldname: Bytes = text(&at(units,unit),&at(&record.fields,i).name);
+        put(&mut code,&fieldname); put(&mut code,&": ");
+        put(&mut code,&at(args,i).code);
+    }
+    put(&mut code,&" }");
+    return ok[Value,Bytes](Value { ty:ty, code:code, borrowed:false });
+}
+fn variant_value(units: &Seq[CoreAst.Module], unit: Int, base: &CoreAst.Name, member: &CoreAst.Span, payload: &Seq[Value]) -> Result[Value,Bytes] {
+    let ty: CoreBackendTypes.Ty = primitive(1);
+    match nominal(units,unit,base,true) {
+        Result.Ok(found) => { ty = found; }, Result.Err(e) => { return err[Value,Bytes](e); }
+    }
+    let case: Int = -1;
+    for i in 0..length(&at(&at(units,ty.owner).variants,ty.declaration).cases) {
+        if CoreBackendTypes.eq_span(&at(units,unit),member,&at(units,ty.owner),
+            &at(&at(&at(units,ty.owner).variants,ty.declaration).cases,i).name) { case = i; break; } else {}
+    }
+    if case < 0 { return error_value(&"unknown case"); } else {}
+    let code: Bytes = bytes(args_size(payload) + length(&ty.code) + member.length + 16);
+    put(&mut code,&ty.code); put(&mut code,&"::c_");
+    let member_text: Bytes = text(&at(units,unit),member);
+    put(&mut code,&member_text);
+    match at(&at(&at(units,ty.owner).variants,ty.declaration).cases,case).payload {
+        Option.Some(id) => {
+            if length(payload) != 1 { return error_value(&"case payload arity mismatch"); } else {}
+            let expected: CoreBackendTypes.Ty = primitive(1);
+            match type_of(units,ty.owner,id.index) {
+                Result.Ok(found) => { expected = found; }, Result.Err(e) => { return err[Value,Bytes](e); }
+            }
+            if !CoreBackendTypes.same(&expected,&at(payload,0).ty) { return error_value(&"type mismatch in case payload"); } else {}
+            if at(payload,0).borrowed { return error_value(&"cannot store borrowed payload"); } else {}
+            put(&mut code,&"("); put(&mut code,&at(payload,0).code); put(&mut code,&")");
+        },
+        Option.None => { if length(payload) != 0 { return error_value(&"case payload arity mismatch"); } else {} }
+    }
+    return ok[Value,Bytes](Value { ty:ty, code:code, borrowed:false });
+}
+fn function_vertex(units: &Seq[CoreAst.Module], owner: Int, index: Int) -> Int {
+    let result: Int = index;
+    for i in 0..owner { result = result + length(&at(units,i).functions); }
+    return result;
+}
+fn user_call(units: &Seq[CoreAst.Module], unit: Int, call: &CoreAst.CallValue,
+    args: &Seq[Value], locals: &Seq[Local], calls: &mut Seq[Int],
+    proof_native: Bool, function_name: &Bytes) -> Result[Value,Bytes] {
+    if length(&call.generics) != 0 { return error_value(&"type arguments only on intrinsic calls"); } else {}
+    let owner: Int = CoreBackendTypes.module_for(units,unit,&call.name);
+    if owner < 0 { return error_value(&"unknown module"); } else {}
+    let short: CoreAst.Span = CoreBackendTypes.last(&call.name);
+    let index: Int = CoreBackendTypes.function_for(units,owner,unit,&short);
+    if index < 0 { return error_value(&"unknown function"); } else {}
+    if owner != unit {
+        if !at(&at(units,owner).functions,index).public ||
+            !CoreBackendTypes.imported(&at(units,unit),&at(units,owner)) {
+            return error_value(&"private or unimported function");
+        } else {}
+    } else {}
+    if length(args) != length(&at(&at(units,owner).functions,index).parameters) {
+        return error_value(&"argument count mismatch");
+    } else {}
+    let loaned: Seq[Loan] = seq[Loan](length(args));
+    for i in 0..length(args) {
+        match at(&at(units,unit).expressions,at(&call.arguments,i).index).kind {
+            CoreAst.ExprKind.Borrow(b) => {
+                let path: LocalPath = local_path(&at(units,unit),locals,b.value.index);
+                if path.slot >= 0 {
+                    let key: Bytes = path_name(&at(units,unit),&path);
+                    let mode: Int = 1;
+                    if b.mutable { mode = 2; } else {}
+                    for j in 0..length(&loaned) {
+                        if at(&loaned,j).slot == path.slot &&
+                            overlaps(&key,&at(&loaned,j).path) &&
+                            (mode == 2 || at(&loaned,j).mode == 2) {
+                            return error_value(&"exclusive borrow aliases another argument");
+                        } else {}
+                    }
+                    append_to[Loan](&mut loaned,Loan {slot:path.slot,path:key,mode:mode});
+                } else {}
+            },
+            CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {}, CoreAst.ExprKind.Text(_) => {},
+            CoreAst.ExprKind.Variable(n) => {
+                let mode: Int = at(&at(&at(units,owner).functions,index).parameters,i).mode;
+                if mode != 0 {
+                    let slot: Int = local_index(&at(units,unit),locals,n);
+                    for j in 0..length(&loaned) {
+                        if at(&loaned,j).slot == slot && (mode == 2 || at(&loaned,j).mode == 2) {
+                            return error_value(&"exclusive borrow aliases another argument");
+                        }
+                    }
+                    append_to[Loan](&mut loaned,Loan {slot:slot,path:bytes(0),mode:mode});
+                }
+            },
+            CoreAst.ExprKind.Field(_) => {}, CoreAst.ExprKind.Record(_) => {},
+            CoreAst.ExprKind.Call(_) => {}, CoreAst.ExprKind.Case(_) => {}, CoreAst.ExprKind.Unary(_) => {},
+            CoreAst.ExprKind.Binary(_) => {}
+        }
+    }
+    let code: Bytes = bytes(args_size(args) + at(units,owner).name.length + short.length + 32);
+    put(&mut code,&"crate::m_");
+    let module_name: Bytes = text(&at(units,owner),&at(units,owner).name);
+    put(&mut code,&module_name); put(&mut code,&"::fn_");
+    let method: Bytes = text(&at(units,unit),&short);
+    put(&mut code,&method); put(&mut code,&"(");
+    for i in 0..length(args) {
+        let parameter: CoreBackendTypes.Ty = primitive(1);
+        match type_of(units,owner,at(&at(&at(units,owner).functions,index).parameters,i).ty.index) {
+            Result.Ok(found) => { parameter = found; }, Result.Err(e) => { return err[Value,Bytes](e); }
+        }
+        if !CoreBackendTypes.same(&parameter,&at(args,i).ty) { return error_value(&"type mismatch in call argument"); } else {}
+        let mode: Int = at(&at(&at(units,owner).functions,index).parameters,i).mode;
+        match append_call_arg(&mut code,args,i,mode,&at(units,unit),at(&call.arguments,i).index,locals,false) {
+            Result.Err(e) => { return err[Value,Bytes](e); }, Result.Ok(_) => {}
+        }
+    }
+    put(&mut code,&")?");
+    append_to[Int](&mut calls,function_vertex(units,owner,index));
+    let returns: CoreBackendTypes.Ty = primitive(1);
+    match type_of(units,owner,at(&at(units,owner).functions,index).result.index) {
+        Result.Ok(found) => { returns = found; }, Result.Err(e) => { return err[Value,Bytes](e); }
+    }
+    if proof_native {
+        let callee_module: Bytes = text(&at(units,owner),&at(units,owner).name);
+        let callee_name: Bytes = text(&at(units,owner),&at(&at(units,owner).functions,index).name);
+        let marker: Bytes = effect_prefix(&at(units,unit),function_name,
+            length(&code)+length(&callee_module)+length(&callee_name)+
+            length(args)*length(&at(units,unit).source)+128);
+        put(&mut marker,&" call="); put(&mut marker,&callee_module);
+        put(&mut marker,&"."); put(&mut marker,&callee_name);
+        put(&mut marker,&" args=");
+        let count: Int = 0;
+        for i in 0..length(args) {
+            if at(&at(&at(units,owner).functions,index).parameters,i).mode == 2 {
+                let place: Bytes = effect_place(&at(units,unit),locals,at(&call.arguments,i).index);
+                if length(&place) == 0 { return error_value(&"exclusive argument requires a named place"); } else {}
+                if count != 0 { put(&mut marker,&","); } else {}
+                put(&mut marker,&place);
+                count = count + 1;
+            } else {}
+        }
+        if count == 0 { put(&mut marker,&"-"); } else {}
+        put(&mut marker,&" */ "); put(&mut marker,&code);
+        return ok[Value,Bytes](Value {ty:returns,code:marker,borrowed:false});
+    } else {}
+    return ok[Value,Bytes](Value { ty:returns, code:code, borrowed:false });
+}
+
+fn checked_args(args: &Seq[Value], first: Int, second: Int) -> Bool {
+    if length(args) > first && !int_arg(args,first) { return false; } else {}
+    if second >= 0 && length(args) > second && !int_arg(args,second) { return false; } else {}
+    return true;
+}
+fn generic_type(units: &Seq[CoreAst.Module], unit: Int, call: &CoreAst.CallValue, index: Int) -> Result[CoreBackendTypes.Ty,Bytes] {
+    return type_of(units,unit,at(&call.generics,index).index);
+}
+fn native_sequence_call(unit: &CoreAst.Module, call: &CoreAst.CallValue, args: &Seq[Value],
+    locals: &Seq[Local], expression: Int, operation: &Bytes) -> Result[Bytes,Bytes] {
+    let source: Int = at(&call.arguments,0).index;
+    match at(&unit.expressions,source).kind {
+        CoreAst.ExprKind.Borrow(b) => { source = b.value.index; },
+        CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {},
+        CoreAst.ExprKind.Text(_) => {}, CoreAst.ExprKind.Variable(_) => {},
+        CoreAst.ExprKind.Field(_) => {}, CoreAst.ExprKind.Record(_) => {},
+        CoreAst.ExprKind.Call(_) => {}, CoreAst.ExprKind.Case(_) => {},
+        CoreAst.ExprKind.Unary(_) => {}, CoreAst.ExprKind.Binary(_) => {}
+    }
+    let path: LocalPath = local_path(unit,locals,source);
+    let code: Bytes = bytes(args_size(args) + 256);
+    // This marker is data, not a proof. Module and expression index bind the
+    // site to the captured source closure; slot is the frontend's local index.
+    put(&mut code,&"/* ral.proof-native.v1 module=");
+    let module_name: Bytes = text(unit,&unit.name);
+    put(&mut code,&module_name);
+    put(&mut code,&" expr="); put_number(&mut code,expression);
+    put(&mut code,&" line="); put_number(&mut code,at(&unit.expressions,expression).line);
+    put(&mut code,&" dst_slot="); put_number(&mut code,path.slot);
+    put(&mut code,&" ops=1,");
+    if equal(operation,&"set_at") { put(&mut code,&"2,3,5"); }
+    else if equal(operation,&"append_to") { put(&mut code,&"3,4"); }
+    else { put(&mut code,&"3,6"); }
+    put(&mut code,&" */ { let __pn_dst = ");
+    match append_call_arg(&mut code,args,0,2,unit,at(&call.arguments,0).index,locals,false) {
+        Result.Err(e) => { return err[Bytes,Bytes](e); }, Result.Ok(_) => {}
+    }
+    put(&mut code,&"; ");
+    let last: Int = length(args) - 1;
+    if last == 2 {
+        put(&mut code,&"let __pn_index = ");
+        match arg_code(&at(args,1),0,is_borrow_expr(unit,at(&call.arguments,1).index)) {
+            Result.Err(e) => { return err[Bytes,Bytes](e); },
+            Result.Ok(index_code) => { put(&mut code,&index_code); }
+        }
+        put(&mut code,&"; ");
+    } else {}
+    put(&mut code,&"let __pn_item = ");
+    match arg_code(&at(args,last),0,is_borrow_expr(unit,at(&call.arguments,last).index)) {
+        Result.Err(e) => { return err[Bytes,Bytes](e); },
+        Result.Ok(item_code) => { put(&mut code,&item_code); }
+    }
+    put(&mut code,&"; host::"); put(&mut code,operation);
+    put(&mut code,&"(__pn_dst, ");
+    if last == 2 { put(&mut code,&"__pn_index, "); } else {}
+    put(&mut code,&"__pn_item)? }");
+    return ok[Bytes,Bytes](code);
+}
+fn intrinsic_call(units: &Seq[CoreAst.Module], unit: Int, call: &CoreAst.CallValue,
+    args: &Seq[Value], locals: &Seq[Local], proof_native: Bool, expression: Int,
+    function_name: &Bytes) -> Result[Value,Bytes] {
+    let n: Bytes = name(&at(units,unit),&call.name);
+    let ng: Int = length(&call.generics);
+    let na: Int = length(args);
+    let generics: Seq[CoreBackendTypes.Ty] = seq[CoreBackendTypes.Ty](ng);
+    for i in 0..ng {
+        match generic_type(units,unit,call,i) {
+            Result.Ok(t) => { append_to[CoreBackendTypes.Ty](&mut generics,t); },
+            Result.Err(e) => { return err[Value,Bytes](e); }
+        }
+    }
+    let result: CoreBackendTypes.Ty = primitive(1);
+    let generic_size: Int = 0;
+    for i in 0..length(&generics) { generic_size = generic_size + length(&at(&generics,i).code); }
+    let function: Bytes = bytes(generic_size + 128);
+    let code: Bytes = bytes(args_size(args) + generic_size + 128);
+    let mode: Int = 0;
+    if equal(&n,&"some") || equal(&n,&"none") || equal(&n,&"ok") || equal(&n,&"err") {
+        if equal(&n,&"some") || equal(&n,&"none") {
+            if ng != 1 { return error_value(&"Option constructor requires [T]"); } else {}
+            let empty: CoreBackendTypes.Ty = primitive(1);
+            result = CoreBackendTypes.container(6,&at(&generics,0),&empty);
+        } else {
+            if ng != 2 { return error_value(&"Result constructor requires [T,E]"); } else {}
+            result = CoreBackendTypes.container(7,&at(&generics,0),&at(&generics,1));
+        }
+        if equal(&n,&"none") {
+            if na != 0 { return error_value(&"none takes no payload"); } else {}
+            put(&mut code,&"None");
+        } else {
+            if na != 1 { return error_value(&"constructor takes one payload"); } else {}
+            let wanted: Int = 0;
+            if equal(&n,&"err") { wanted = 1; } else {}
+            if !CoreBackendTypes.same(&at(args,0).ty,&at(&generics,wanted)) {
+                return error_value(&"type mismatch in constructor");
+            } else {}
+            if at(args,0).borrowed { return error_value(&"borrowed value cannot be stored"); } else {}
+            if equal(&n,&"some") { put(&mut code,&"Some("); } else {}
+            if equal(&n,&"ok") { put(&mut code,&"Ok("); } else {}
+            if equal(&n,&"err") { put(&mut code,&"Err("); } else {}
+            put(&mut code,&at(args,0).code); put(&mut code,&")");
+        }
+        return ok[Value,Bytes](Value {ty:result,code:code,borrowed:false});
+    } else {}
+    if equal(&n,&"arg_count") || equal(&n,&"host_stamp") ||
+        equal(&n,&"host_self_sha256") || equal(&n,&"host_self_path") ||
+        equal(&n,&"host_source_root") || equal(&n,&"host_output_root") {
+        if na != 0 || ng != 0 { return error_value(&"zero-argument intrinsic takes no arguments"); } else {}
+        if equal(&n,&"arg_count") { put(&mut function,&"arg_count"); result = primitive(1); }
+        else if equal(&n,&"host_self_sha256") { put(&mut function,&"self_sha256"); result = primitive(3); }
+        else if equal(&n,&"host_stamp") { put(&mut function,&"stamp"); result = primitive(3); }
+        else if equal(&n,&"host_self_path") { put(&mut function,&"self_path"); result = primitive(3); }
+        else if equal(&n,&"host_source_root") { put(&mut function,&"source_root"); result = primitive(3); }
+        else { put(&mut function,&"output_root"); result = primitive(3); }
+        put(&mut code,&"host::"); put(&mut code,&function); put(&mut code,&"()?");
+        return ok[Value,Bytes](Value {ty:result,code:code,borrowed:false});
+    } else {}
+    if equal(&n,&"length") || equal(&n,&"get") || equal(&n,&"at") {
+        if ng != 0 || (equal(&n,&"length") && na != 1) ||
+            (!equal(&n,&"length") && na != 2) { return error_value(&"collection intrinsic arity mismatch"); } else {}
+        if equal(&n,&"length") {
+            if at(args,0).ty.kind != 3 && at(args,0).ty.kind != 5 { return error_value(&"length expects Bytes or Seq"); } else {}
+            put(&mut code,&"host::length(");
+        } else if equal(&n,&"get") {
+            if !bytes_arg(args,0) || !int_arg(args,1) { return error_value(&"get(bytes,index) expected"); } else {}
+            put(&mut code,&"host::get(");
+        } else {
+            if at(args,0).ty.kind != 5 || !int_arg(args,1) { return error_value(&"at expects Seq and Int"); } else {}
+            result = CoreBackendTypes.from_code_units(units,&at(args,0).ty.first);
+            put(&mut code,&"host::at(");
+        }
+        for i in 0..na {
+            let arg_mode: Int = 0;
+            if i == 0 { arg_mode = 3; } else {}
+            match append_arg(&mut code,args,i,arg_mode,is_borrow_expr(&at(units,unit),at(&call.arguments,i).index),false) {
+                Result.Err(e) => { return err[Value,Bytes](e); }, Result.Ok(_) => {}
+            }
+        }
+        put(&mut code,&")?");
+        if equal(&n,&"at") {
+            if CoreBackendTypes.scalar(&result) {
+                let deref: Bytes = bytes(length(&code) + 1);
+                put(&mut deref,&"*"); put(&mut deref,&code);
+                return ok[Value,Bytes](Value {ty:result,code:deref,borrowed:false});
+            } else {}
+            return ok[Value,Bytes](Value {ty:result,code:code,borrowed:true});
+        } else {}
+        return ok[Value,Bytes](Value {ty:result,code:code,borrowed:false});
+    } else {}
+    if equal(&n,&"seq") || equal(&n,&"append") || equal(&n,&"replace") ||
+        equal(&n,&"append_to") || equal(&n,&"set_at") || equal(&n,&"pop") || equal(&n,&"truncate") {
+        if ng != 1 { return error_value(&"sequence intrinsic requires [T]"); } else {}
+        let expected: CoreBackendTypes.Ty = CoreBackendTypes.container(5,&at(&generics,0),&primitive(1));
+        if equal(&n,&"seq") {
+            if na != 1 || !int_arg(args,0) { return error_value(&"seq[T](capacity) expected"); } else {}
+            result = expected;
+            put(&mut function,&"seq::<"); put(&mut function,&at(&generics,0).code); put(&mut function,&">");
+        } else if equal(&n,&"append") || equal(&n,&"replace") {
+            let arity: Int = 3;
+            if equal(&n,&"append") { arity = 2; } else {}
+            if na != arity { return error_value(&"append/replace arity mismatch"); } else {}
+            if !CoreBackendTypes.same(&at(args,0).ty,&expected) ||
+                !CoreBackendTypes.same(&at(args,na-1).ty,&at(&generics,0)) ||
+                (na == 3 && !int_arg(args,1)) { return error_value(&"sequence element type mismatch"); } else {}
+            result = expected;
+            put(&mut function,&n);
+        } else if equal(&n,&"append_to") || equal(&n,&"set_at") {
+            let arity: Int = 3;
+            if equal(&n,&"append_to") { arity = 2; } else {}
+            if na != arity { return error_value(&"append_to/set_at arity mismatch"); } else {}
+            if !CoreBackendTypes.same(&at(args,0).ty,&expected) ||
+                !CoreBackendTypes.same(&at(args,na-1).ty,&at(&generics,0)) ||
+                (na == 3 && !int_arg(args,1)) { return error_value(&"sequence element type mismatch"); } else {}
+            mode = 2;
+            put(&mut function,&n);
+        } else if equal(&n,&"pop") {
+            if na != 1 || !CoreBackendTypes.same(&at(args,0).ty,&expected) { return error_value(&"pop[T](&mut seq) expected"); } else {}
+            result = CoreBackendTypes.from_code_units(units,&at(&generics,0).code);
+            mode = 2;
+            put(&mut function,&"pop");
+        } else {
+            if na != 2 || !CoreBackendTypes.same(&at(args,0).ty,&expected) || !int_arg(args,1) {
+                return error_value(&"truncate[T](&mut seq,length) expected");
+            } else {}
+            mode = 2;
+            put(&mut function,&"truncate");
+        }
+        if proof_native && (equal(&n,&"append_to") || equal(&n,&"set_at")) {
+            match native_sequence_call(&at(units,unit),call,args,locals,expression,&n) {
+                Result.Err(e) => { return err[Value,Bytes](e); },
+                Result.Ok(anf) => {
+                    let target: Bytes = effect_place(&at(units,unit),locals,at(&call.arguments,0).index);
+                    if length(&target) == 0 { return error_value(&"mutation requires a named place"); } else {}
+                    let annotated: Bytes = effect_write(&at(units,unit),function_name,&n,&target,&anf);
+                    return ok[Value,Bytes](Value {ty:result,code:annotated,borrowed:false});
+                }
+            }
+        } else {}
+        put(&mut code,&"host::"); put(&mut code,&function); put(&mut code,&"(");
+        for i in 0..na {
+            let arg_mode: Int = 0;
+            if i == 0 { arg_mode = mode; } else {}
+            match append_call_arg(&mut code,args,i,arg_mode,&at(units,unit),at(&call.arguments,i).index,locals,equal(&n,&"truncate")) {
+                Result.Err(e) => { return err[Value,Bytes](e); }, Result.Ok(_) => {}
+            }
+        }
+        put(&mut code,&")?");
+        if proof_native && (equal(&n,&"pop") || equal(&n,&"truncate")) {
+            let target: Bytes = effect_place(&at(units,unit),locals,at(&call.arguments,0).index);
+            if length(&target) == 0 { return error_value(&"mutation requires a named place"); } else {}
+            let annotated: Bytes = effect_write(&at(units,unit),function_name,&n,&target,&code);
+            return ok[Value,Bytes](Value {ty:result,code:annotated,borrowed:false});
+        } else {}
+        return ok[Value,Bytes](Value {ty:result,code:code,borrowed:false});
+    } else {}
+    if equal(&n,&"fail") {
+        if ng != 1 || na != 1 || !bytes_arg(args,0) { return error_value(&"fail[T](bytes) requires explicit result type"); } else {}
+        result = CoreBackendTypes.from_code_units(units,&at(&generics,0).code);
+        put(&mut code,&"host::fail::<"); put(&mut code,&result.code); put(&mut code,&">(");
+        match append_arg(&mut code,args,0,3,is_borrow_expr(&at(units,unit),at(&call.arguments,0).index),false) {
+            Result.Err(e) => { return err[Value,Bytes](e); }, Result.Ok(_) => {}
+        }
+        put(&mut code,&")?");
+        return ok[Value,Bytes](Value {ty:result,code:code,borrowed:false});
+    } else {}
+    if ng != 0 { return error_value(&"intrinsic takes no type parameters"); } else {}
+    if equal(&n,&"bytes") || equal(&n,&"read") || equal(&n,&"arg") ||
+        equal(&n,&"push") || equal(&n,&"push_to") || equal(&n,&"append_bytes_to") || equal(&n,&"slice") {
+        if equal(&n,&"bytes") || equal(&n,&"read") {
+            if na != 1 || !int_arg(args,0) { return error_value(&"bytes/read expects capacity"); } else {}
+            result = primitive(3);
+            if equal(&n,&"read") { put(&mut function,&"stdin"); } else { put(&mut function,&"bytes"); }
+        } else if equal(&n,&"arg") {
+            if na != 2 || !checked_args(args,0,1) { return error_value(&"arg(index,cap) expected"); } else {}
+            result = primitive(3); put(&mut function,&"arg");
+        } else if equal(&n,&"push") {
+            if na != 2 || !bytes_arg(args,0) || !int_arg(args,1) { return error_value(&"push(bytes,byte) expected"); } else {}
+            result = primitive(3); put(&mut function,&"push");
+        } else if equal(&n,&"push_to") {
+            if na != 2 || !bytes_arg(args,0) || !int_arg(args,1) { return error_value(&"push_to(&mut bytes,byte) expected"); } else {}
+            mode = 2; put(&mut function,&"push_to");
+        } else if equal(&n,&"append_bytes_to") {
+            if na != 4 || !bytes_arg(args,0) || !bytes_arg(args,1) || !checked_args(args,2,3) {
+                return error_value(&"append_bytes_to(&mut bytes,input,start,length) expected");
+            }
+            mode = 2; put(&mut function,&"append_bytes_to");
+        } else {
+            if na != 4 || !bytes_arg(args,0) || !checked_args(args,1,2) || !int_arg(args,3) {
+                return error_value(&"slice(bytes,start,length,capacity) expected");
+            } else {}
+            result = primitive(3); mode = 3; put(&mut function,&"slice");
+        }
+    } else if equal(&n,&"equal") || equal(&n,&"compare") || equal(&n,&"sha256") {
+        if equal(&n,&"sha256") {
+            if na != 1 || !bytes_arg(args,0) { return error_value(&"sha256(bytes) expected"); } else {}
+            result = primitive(3); put(&mut function,&"sha256");
+        } else {
+            if na != 2 || !bytes_arg(args,0) || !bytes_arg(args,1) { return error_value(&"equal/compare(bytes,bytes) expected"); } else {}
+            if equal(&n,&"equal") { result = primitive(2); } else {}
+            put(&mut function,&n);
+        }
+        mode = 3;
+    } else if equal(&n,&"write") || equal(&n,&"host_stderr") ||
+        equal(&n,&"host_read") || equal(&n,&"host_read_output") ||
+        equal(&n,&"host_write_new") || equal(&n,&"host_mkdir_new") ||
+        equal(&n,&"host_mkdir_parents") || equal(&n,&"host_run_dir") ||
+        equal(&n,&"host_source_path") || equal(&n,&"host_install_executable") || equal(&n,&"host_run") {
+        mode = 3;
+        if equal(&n,&"write") { if na != 1 || !bytes_arg(args,0) { return error_value(&"write arity mismatch"); } else {} put(&mut function,&"stdout"); }
+        else if equal(&n,&"host_stderr") {
+            if na != 1 || !bytes_arg(args,0) { return error_value(&"host_stderr arity mismatch"); } else {}
+            put(&mut function,&"stderr");
+        }
+        else if equal(&n,&"host_read") || equal(&n,&"host_read_output") {
+            if na != 2 || !bytes_arg(args,0) || !int_arg(args,1) { return error_value(&"host read arity mismatch"); } else {}
+            result = primitive(3);
+            if equal(&n,&"host_read") { put(&mut function,&"file_read"); } else { put(&mut function,&"output_read"); }
+        }
+        else if equal(&n,&"host_write_new") {
+            if na != 2 || !bytes_arg(args,0) || !bytes_arg(args,1) { return error_value(&"host_write_new arity mismatch"); } else {}
+            put(&mut function,&"file_create");
+        }
+        else if equal(&n,&"host_mkdir_new") || equal(&n,&"host_mkdir_parents") {
+            if na != 1 || !bytes_arg(args,0) { return error_value(&"host mkdir arity mismatch"); } else {}
+            if equal(&n,&"host_mkdir_new") { put(&mut function,&"dir_create"); }
+            else { put(&mut function,&"dir_parents"); }
+        }
+        else if equal(&n,&"host_run_dir") {
+            if na != 1 || !bytes_arg(args,0) { return error_value(&"host_run_dir arity mismatch"); } else {}
+            result = primitive(3); put(&mut function,&"run_dir");
+        }
+        else if equal(&n,&"host_source_path") {
+            if na != 1 || !bytes_arg(args,0) { return error_value(&"host_source_path arity mismatch"); } else {}
+            result = primitive(3); put(&mut function,&"source_path");
+        }
+        else if equal(&n,&"host_install_executable") {
+            if na != 2 || !bytes_arg(args,0) || !bytes_arg(args,1) { return error_value(&"host_install_executable arity mismatch"); } else {}
+            put(&mut function,&"install_executable");
+        }
+        else {
+            if na != 4 || !bytes_arg(args,0) || at(args,1).ty.kind != 5 ||
+                !equal(&at(args,1).ty.first,&"host::Buffer<u8>") || !int_arg(args,2) || !int_arg(args,3) {
+                return error_value(&"host_run(tool,args,timeout_ms,cap) expected");
+            } else {}
+            result = primitive(4); put(&mut function,&"process");
+        }
+    } else { return error_value(&"unknown intrinsic"); }
+    if proof_native && equal(&n,&"push_to") {
+        match native_sequence_call(&at(units,unit),call,args,locals,expression,&n) {
+            Result.Err(e) => { return err[Value,Bytes](e); },
+            Result.Ok(anf) => {
+                let target: Bytes = effect_place(&at(units,unit),locals,at(&call.arguments,0).index);
+                if length(&target) == 0 { return error_value(&"mutation requires a named place"); } else {}
+                let annotated: Bytes = effect_write(&at(units,unit),function_name,&n,&target,&anf);
+                return ok[Value,Bytes](Value {ty:result,code:annotated,borrowed:false});
+            }
+        }
+    } else {}
+    put(&mut code,&"host::"); put(&mut code,&function); put(&mut code,&"(");
+    for i in 0..na {
+        let arg_mode: Int = 0;
+        if mode == 3 {
+            if i == 0 { arg_mode = 3; } else {}
+            if (equal(&n,&"equal") || equal(&n,&"compare") || equal(&n,&"host_write_new") ||
+                equal(&n,&"host_install_executable") || equal(&n,&"host_run")) && i == 1 { arg_mode = 3; } else {}
+        } else if mode == 2 && i == 0 { arg_mode = 2; } else {}
+        if equal(&n,&"append_bytes_to") && i == 1 { arg_mode = 3; }
+        match append_call_arg(&mut code,args,i,arg_mode,&at(units,unit),at(&call.arguments,i).index,locals,
+            equal(&n,&"host_run") || equal(&n,&"push_to") || equal(&n,&"host_install_executable")) {
+            Result.Err(e) => { return err[Value,Bytes](e); }, Result.Ok(_) => {}
+        }
+    }
+    put(&mut code,&")");
+    if !equal(&n,&"equal") && !equal(&n,&"compare") { put(&mut code,&"?"); } else {}
+    if proof_native && equal(&n,&"append_bytes_to") {
+        let target: Bytes = effect_place(&at(units,unit),locals,at(&call.arguments,0).index);
+        if length(&target) == 0 { return error_value(&"mutation requires a named place"); } else {}
+        let annotated: Bytes = effect_write(&at(units,unit),function_name,&n,&target,&code);
+        return ok[Value,Bytes](Value {ty:result,code:annotated,borrowed:false});
+    } else {}
+    return ok[Value,Bytes](Value {ty:result,code:code,borrowed:false});
+}
+
+fn base_local(units: &Seq[CoreAst.Module], unit: Int, index: Int, borrow: Bool,
+    locals: &Seq[Local], live: &mut Seq[Int], moved: &Seq[Moved]) -> Result[Value,Bytes] {
+    match at(&at(units,unit).expressions,index).kind {
+        CoreAst.ExprKind.Variable(span) => {
+            let slot: Int = local_index(&at(units,unit),locals,span);
+            if slot < 0 { return error_value(&"unknown variable"); } else {}
+            if at(live,slot) == 0 || moved_any(moved,slot) { return error_value(&"use after move"); } else {}
+            let ty: CoreBackendTypes.Ty = copy_ty(&at(locals,slot).ty);
+            if at(locals,slot).borrowed && !CoreBackendTypes.scalar(&ty) && !borrow {
+                return error_value(&"cannot move borrowed variable");
+            } else {}
+            let code: Bytes = bytes(span.length + 4);
+            if at(locals,slot).borrowed && CoreBackendTypes.scalar(&ty) { put(&mut code,&"*"); } else {}
+            put(&mut code,&"v_");
+            let n: Bytes = text(&at(units,unit),span);
+            put(&mut code,&n);
+            let borrowed: Bool = at(locals,slot).borrowed && !CoreBackendTypes.scalar(&ty);
+            if !borrow && !CoreBackendTypes.scalar(&ty) && !borrowed { set_at[Int](&mut live,slot,0); } else {}
+            return ok[Value,Bytes](Value {ty:ty,code:code,borrowed:borrowed});
+        },
+        CoreAst.ExprKind.Integer(n) => {
+            let code: Bytes = bytes(32);
+            if n == -9223372036854775807 - 1 { put(&mut code,&"i64::MIN"); }
+            else { put_number(&mut code,n); put(&mut code,&"i64"); }
+            return ok[Value,Bytes](Value {ty:primitive(1),code:code,borrowed:false});
+        },
+        CoreAst.ExprKind.Boolean(b) => {
+            if b { return ok[Value,Bytes](Value {ty:primitive(2),code:"true",borrowed:false}); } else {}
+            return ok[Value,Bytes](Value {ty:primitive(2),code:"false",borrowed:false});
+        },
+        CoreAst.ExprKind.Text(raw) => {
+            let code: Bytes = bytes(length(raw) * 6 + 64);
+            if borrow { put(&mut code,&"(&"); } else { put(&mut code,&"host::literal(&"); }
+            put(&mut code,&"[");
+            for j in 0..length(raw) {
+                if j != 0 { put(&mut code,&", "); } else {}
+                put_number(&mut code,get(raw,j));
+                if borrow && j == 0 { put(&mut code,&"u8"); } else {}
+            }
+            if borrow { put(&mut code,&"] as &[u8])"); } else { put(&mut code,&"])?"); }
+            return ok[Value,Bytes](Value {ty:primitive(3),code:code,borrowed:borrow});
+        },
+        CoreAst.ExprKind.Borrow(_) => {}, CoreAst.ExprKind.Field(_) => {},
+        CoreAst.ExprKind.Record(_) => {}, CoreAst.ExprKind.Call(_) => {},
+        CoreAst.ExprKind.Case(_) => {}, CoreAst.ExprKind.Unary(_) => {},
+        CoreAst.ExprKind.Binary(_) => {}
+    }
+    return error_value(&"internal: compound expression in base_local");
+}
+fn binary_value(unit: &CoreAst.Module, op: &CoreAst.Span, left: Value, right: Value) -> Result[Value,Bytes] {
+    let symbol: Bytes = text(unit,op);
+    let result: CoreBackendTypes.Ty = primitive(1);
+    let code: Bytes = bytes(length(&left.code) + length(&right.code) + length(&symbol) + 64);
+    let host: Bytes = bytes(16);
+    if equal(&symbol,&"+") || equal(&symbol,&"-") || equal(&symbol,&"*") ||
+        equal(&symbol,&"/") || equal(&symbol,&"%") {
+        if left.ty.kind != 1 || right.ty.kind != 1 { return error_value(&"arithmetic requires Int"); } else {}
+        if equal(&symbol,&"+") { put(&mut host,&"add"); } else {}
+        if equal(&symbol,&"-") { put(&mut host,&"sub"); } else {}
+        if equal(&symbol,&"*") { put(&mut host,&"mul"); } else {}
+        if equal(&symbol,&"/") { put(&mut host,&"div"); } else {}
+        if equal(&symbol,&"%") { put(&mut host,&"rem"); } else {}
+        put(&mut code,&"host::"); put(&mut code,&host);
+        put(&mut code,&"("); put(&mut code,&left.code);
+        put(&mut code,&", "); put(&mut code,&right.code); put(&mut code,&")?");
+    } else {
+        if equal(&symbol,&"&&") || equal(&symbol,&"||") {
+            if left.ty.kind != 2 || right.ty.kind != 2 { return error_value(&"boolean operator requires Bool"); } else {}
+        } else {
+            if !equal(&symbol,&"==") && !equal(&symbol,&"!=") &&
+                !equal(&symbol,&"<") && !equal(&symbol,&"<=") &&
+                !equal(&symbol,&">") && !equal(&symbol,&">=") {
+                return error_value(&"unknown binary operator");
+            } else {}
+            if !CoreBackendTypes.same(&left.ty,&right.ty) { return error_value(&"type mismatch in comparison"); } else {}
+            if !CoreBackendTypes.scalar(&left.ty) { return error_value(&"comparison requires Int or Bool (use equal for Bytes)"); } else {}
+            if left.ty.kind == 2 && !equal(&symbol,&"==") && !equal(&symbol,&"!=") {
+                return error_value(&"boolean ordering is not defined");
+            } else {}
+        }
+        result = primitive(2);
+        put(&mut code,&"("); put(&mut code,&left.code); put(&mut code,&" ");
+        put(&mut code,&symbol); put(&mut code,&" "); put(&mut code,&right.code);
+        put(&mut code,&")");
+    }
+    return ok[Value,Bytes](Value {ty:result,code:code,borrowed:false});
+}
+fn unary_value(unit: &CoreAst.Module, op: &CoreAst.Span, child: Value) -> Result[Value,Bytes] {
+    let symbol: Bytes = text(unit,op);
+    let code: Bytes = bytes(length(&child.code) + 32);
+    if equal(&symbol,&"-") {
+        if child.ty.kind != 1 { return error_value(&"type mismatch: unary minus requires Int"); } else {}
+        put(&mut code,&"host::neg("); put(&mut code,&child.code); put(&mut code,&")?");
+        return ok[Value,Bytes](Value {ty:primitive(1),code:code,borrowed:false});
+    } else {}
+    if equal(&symbol,&"!") {
+        if child.ty.kind != 2 { return error_value(&"type mismatch: negation requires Bool"); } else {}
+        put(&mut code,&"(!"); put(&mut code,&child.code); put(&mut code,&")");
+        return ok[Value,Bytes](Value {ty:primitive(2),code:code,borrowed:false});
+    } else {}
+    return error_value(&"unknown unary operator");
+}
+fn prefix_name(name: &CoreAst.Name) -> CoreAst.Name {
+    let out: Seq[CoreAst.Span] = seq[CoreAst.Span](length(&name.parts));
+    for i in 0..length(&name.parts) - 1 {
+        append_to[CoreAst.Span](&mut out,CoreAst.Span {
+            start:at(&name.parts,i).start,length:at(&name.parts,i).length,line:at(&name.parts,i).line
+        });
+    }
+    return CoreAst.Name { parts:out };
+}
+fn call_value(units: &Seq[CoreAst.Module], unit: Int, call: &CoreAst.CallValue, args: &Seq[Value],
+    locals: &Seq[Local], calls: &mut Seq[Int], proof_native: Bool, expression: Int,
+    function_name: &Bytes) -> Result[Value,Bytes] {
+    if length(&call.name.parts) > 1 {
+        let base: CoreAst.Name = prefix_name(&call.name);
+        let owner: Int = CoreBackendTypes.module_for(units,unit,&base);
+        if owner >= 0 {
+            let short: CoreAst.Span = CoreBackendTypes.last(&base);
+            if CoreBackendTypes.variant_for(units,owner,unit,&short) >= 0 {
+                if length(&call.generics) != 0 { return error_value(&"variant constructors take no type parameters"); } else {}
+                if length(args) > 1 { return error_value(&"case accepts at most one payload"); } else {}
+                let member: CoreAst.Span = CoreBackendTypes.last(&call.name);
+                return variant_value(units,unit,&base,&member,args);
+            } else {}
+        } else {}
+    } else {}
+    let n: Bytes = name(&at(units,unit),&call.name);
+    if length(&call.name.parts) == 1 && intrinsic(&n) { return intrinsic_call(units,unit,call,args,locals,proof_native,expression,function_name); } else {}
+    return user_call(units,unit,call,args,locals,calls,proof_native,function_name);
+}
+
+fn evaluate(units: &Seq[CoreAst.Module], unit: Int, expr: Int, borrow: Bool,
+    locals: &Seq[Local], live: &mut Seq[Int], moved: &mut Seq[Moved],
+    calls: &mut Seq[Int], proof_native: Bool, function_name: &Bytes) -> Result[Value,Bytes] {
+    let work: Seq[ExprFrame] = seq[ExprFrame](length(&at(units,unit).expressions) * 2 + 64);
+    let values: Seq[Value] = seq[Value](length(&at(units,unit).expressions) + 64);
+    append_to[ExprFrame](&mut work,ExprFrame {index:expr,borrow:borrow,stage:0,base:0,call_arg:false});
+    loop length(&at(units,unit).expressions) * 4 + 128 {
+        if length(&work) == 0 {
+            if length(&values) != 1 { return error_value(&"malformed expression arena"); } else {}
+            return ok[Value,Bytes](pop[Value](&mut values));
+        } else {}
+        let frame: ExprFrame = pop[ExprFrame](&mut work);
+        if frame.stage == 0 {
+            append_to[ExprFrame](&mut work,ExprFrame {
+                index:frame.index,borrow:frame.borrow,stage:1,base:length(&values),call_arg:frame.call_arg
+            });
+            match at(&at(units,unit).expressions,frame.index).kind {
+                CoreAst.ExprKind.Borrow(b) => {
+                    if !frame.call_arg { return error_value(&"borrow syntax is only permitted as a call argument"); } else {}
+                    append_to[ExprFrame](&mut work,ExprFrame {index:b.value.index,borrow:true,stage:0,base:0,call_arg:false});
+                },
+                CoreAst.ExprKind.Field(f) => {
+                    let path: LocalPath = local_path(&at(units,unit),locals,frame.index);
+                    if path.slot < 0 {
+                        append_to[ExprFrame](&mut work,ExprFrame {index:f.value.index,borrow:true,stage:0,base:0,call_arg:false});
+                    } else {}
+                },
+                CoreAst.ExprKind.Record(r) => {
+                    for j in 0..length(&r.fields) {
+                        let i: Int = length(&r.fields) - j - 1;
+                        append_to[ExprFrame](&mut work,ExprFrame {
+                            index:at(&r.fields,i).value.index,borrow:false,stage:0,base:0,call_arg:false
+                        });
+                    }
+                },
+                CoreAst.ExprKind.Call(c) => {
+                    for j in 0..length(&c.arguments) {
+                        let i: Int = length(&c.arguments) - j - 1;
+                        let mode: Int = call_mode(units,unit,c,i);
+                        append_to[ExprFrame](&mut work,ExprFrame {
+                            index:at(&c.arguments,i).index,borrow:mode != 0,stage:0,base:0,call_arg:true
+                        });
+                    }
+                },
+                CoreAst.ExprKind.Case(c) => {
+                    match c.payload {
+                        Option.Some(id) => { append_to[ExprFrame](&mut work,ExprFrame {index:id.index,borrow:false,stage:0,base:0,call_arg:false}); },
+                        Option.None => {}
+                    }
+                },
+                CoreAst.ExprKind.Unary(u) => {
+                    append_to[ExprFrame](&mut work,ExprFrame {index:u.value.index,borrow:false,stage:0,base:0,call_arg:false});
+                },
+                CoreAst.ExprKind.Binary(b) => {
+                    append_to[ExprFrame](&mut work,ExprFrame {index:b.right.index,borrow:false,stage:0,base:0,call_arg:false});
+                    append_to[ExprFrame](&mut work,ExprFrame {index:b.left.index,borrow:false,stage:0,base:0,call_arg:false});
+                },
+                CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {},
+                CoreAst.ExprKind.Text(_) => {}, CoreAst.ExprKind.Variable(_) => {}
+            }
+        } else {
+            let reverse: Seq[Value] = seq[Value](length(&values) - frame.base);
+            let args: Seq[Value] = seq[Value](length(&values) - frame.base);
+            for i in 0..length(&values) - frame.base { append_to[Value](&mut reverse,pop[Value](&mut values)); }
+            loop length(&reverse) + 1 {
+                if length(&reverse) == 0 { break; } else {}
+                append_to[Value](&mut args,pop[Value](&mut reverse));
+            }
+            let resolved: Result[Value,Bytes] = error_value(&"malformed expression");
+            match at(&at(units,unit).expressions,frame.index).kind {
+                CoreAst.ExprKind.Integer(_) => { resolved = base_local(units,unit,frame.index,frame.borrow,locals,&mut live,&moved); },
+                CoreAst.ExprKind.Boolean(_) => { resolved = base_local(units,unit,frame.index,frame.borrow,locals,&mut live,&moved); },
+                CoreAst.ExprKind.Text(_) => { resolved = base_local(units,unit,frame.index,frame.borrow,locals,&mut live,&moved); },
+                CoreAst.ExprKind.Variable(_) => { resolved = base_local(units,unit,frame.index,frame.borrow,locals,&mut live,&moved); },
+                CoreAst.ExprKind.Borrow(b) => {
+                    if length(&args) != 1 { return error_value(&"invalid loan expression"); } else {}
+                    match borrow_code(&at(units,unit),locals,&live,&moved,b.value.index,b.mutable,&at(&args,0)) {
+                        Result.Err(e) => { return err[Value,Bytes](e); },
+                        Result.Ok(code) => {
+                            let t: CoreBackendTypes.Ty = copy_value_ty(&at(&args,0));
+                            resolved = ok[Value,Bytes](Value {ty:t,code:code,borrowed:true});
+                        }
+                    }
+                },
+                CoreAst.ExprKind.Field(f) => {
+                    let path: LocalPath = local_path(&at(units,unit),locals,frame.index);
+                    if path.slot >= 0 {
+                        resolved = project_local(units,unit,&path,frame.borrow,locals,&live,&mut moved);
+                    } else {
+                        if length(&args) != 1 { return error_value(&"invalid field expression"); } else {}
+                        resolved = field_value(units,unit,&f.field,pop[Value](&mut args),frame.borrow);
+                    }
+                },
+                CoreAst.ExprKind.Record(r) => { resolved = record_value(units,unit,r,&args); },
+                CoreAst.ExprKind.Call(c) => { resolved = call_value(units,unit,c,&args,locals,&mut calls,proof_native,frame.index,function_name); },
+                CoreAst.ExprKind.Case(c) => {
+                    let path: LocalPath = local_path(&at(units,unit),locals,frame.index);
+                    if path.slot >= 0 && length(&args) == 0 {
+                        resolved = project_local(units,unit,&path,frame.borrow,locals,&live,&mut moved);
+                    } else { resolved = variant_value(units,unit,&c.name,&c.member,&args); }
+                },
+                CoreAst.ExprKind.Unary(u) => {
+                    if length(&args) != 1 { return error_value(&"invalid unary expression"); } else {}
+                    resolved = unary_value(&at(units,unit),&u.op,pop[Value](&mut args));
+                },
+                CoreAst.ExprKind.Binary(b) => {
+                    if length(&args) != 2 { return error_value(&"invalid binary expression"); } else {}
+                    let right: Value = pop[Value](&mut args);
+                    resolved = binary_value(&at(units,unit),&b.op,pop[Value](&mut args),right);
+                }
+            }
+            match resolved {
+                Result.Err(e) => { return err[Value,Bytes](e); },
+                Result.Ok(v) => { append_to[Value](&mut values,v); }
+            }
+        }
+    }
+    return error_value(&"expression worklist budget exceeded");
+}
+
+record CaseInfo { name: Bytes; payload: CoreBackendTypes.Ty; has_payload: Bool; pattern: Bytes; }
+record Body { code: Bytes; returns: Bool; }
+fn lives(live: &Seq[Int]) -> Seq[Int] {
+    let snapshot: Seq[Int] = seq[Int](length(live));
+    for i in 0..length(live) { append_to[Int](&mut snapshot,at(live,i)); }
+    return snapshot;
+}
+fn restore(live: &mut Seq[Int], saved: &Seq[Int]) -> Int {
+    truncate[Int](&mut live,0);
+    for i in 0..length(saved) { append_to[Int](&mut live,at(saved,i)); }
+    return length(live);
+}
+fn cases(units: &Seq[CoreAst.Module], ty: &CoreBackendTypes.Ty) -> Int {
+    if ty.kind == 6 || ty.kind == 7 { return 2; } else {}
+    if CoreBackendTypes.nominal_variant(units,ty) {
+        return length(&at(&at(units,ty.owner).variants,ty.declaration).cases);
+    } else {}
+    return -1;
+}
+fn arm_case(units: &Seq[CoreAst.Module], unit: Int, ty: &CoreBackendTypes.Ty,
+    arm: &CoreAst.MatchArm) -> Result[CaseInfo,Bytes] {
+    let count: Int = length(&arm.case_name.parts);
+    if count < 2 { return err[CaseInfo,Bytes]("match arm requires Variant.Case"); } else {}
+    let short: CoreAst.Span = CoreBackendTypes.last(&arm.case_name);
+    let member: Bytes = text(&at(units,unit),&short);
+    let base: CoreAst.Name = prefix_name(&arm.case_name);
+    if CoreBackendTypes.nominal_variant(units,ty) {
+        let found: CoreBackendTypes.Ty = primitive(1);
+        match nominal(units,unit,&base,true) {
+            Result.Err(e) => { return err[CaseInfo,Bytes](e); },
+            Result.Ok(t) => { found = t; }
+        }
+        if !CoreBackendTypes.same(&found,ty) { return err[CaseInfo,Bytes]("wrong match variant"); } else {}
+        for i in 0..cases(units,ty) {
+            if CoreBackendTypes.eq_span(&at(units,unit),&short,&at(units,ty.owner),
+                &at(&at(&at(units,ty.owner).variants,ty.declaration).cases,i).name) {
+                let payload: CoreBackendTypes.Ty = primitive(1);
+                let has_payload: Bool = false;
+                match at(&at(&at(units,ty.owner).variants,ty.declaration).cases,i).payload {
+                    Option.Some(id) => {
+                        has_payload = true;
+                        match type_of(units,ty.owner,id.index) {
+                            Result.Err(e) => { return err[CaseInfo,Bytes](e); },
+                            Result.Ok(t) => { payload = t; }
+                        }
+                    }, Option.None => {}
+                }
+                let pattern: Bytes = bytes(length(&ty.code) + length(&member) + 8);
+                put(&mut pattern,&ty.code); put(&mut pattern,&"::c_"); put(&mut pattern,&member);
+                return ok[CaseInfo,Bytes](CaseInfo {
+                    name:member,payload:payload,has_payload:has_payload,pattern:pattern
+                });
+            } else {}
+        }
+        return err[CaseInfo,Bytes]("unknown case");
+    } else {}
+    let prefix: Bytes = name(&at(units,unit),&base);
+    if ty.kind == 6 {
+        if !equal(&prefix,&"Option") { return err[CaseInfo,Bytes]("wrong match variant"); } else {}
+        if equal(&member,&"Some") {
+            return ok[CaseInfo,Bytes](CaseInfo {name:member,payload:CoreBackendTypes.from_code_units(units,&ty.first),has_payload:true,pattern:"Some"});
+        } else {}
+        if equal(&member,&"None") {
+            return ok[CaseInfo,Bytes](CaseInfo {name:member,payload:primitive(1),has_payload:false,pattern:"None"});
+        } else {}
+    } else if ty.kind == 7 {
+        if !equal(&prefix,&"Result") { return err[CaseInfo,Bytes]("wrong match variant"); } else {}
+        if equal(&member,&"Ok") {
+            return ok[CaseInfo,Bytes](CaseInfo {name:member,payload:CoreBackendTypes.from_code_units(units,&ty.first),has_payload:true,pattern:"Ok"});
+        } else {}
+        if equal(&member,&"Err") {
+            return ok[CaseInfo,Bytes](CaseInfo {name:member,payload:CoreBackendTypes.from_code_units(units,&ty.second),has_payload:true,pattern:"Err"});
+        } else {}
+    } else { return err[CaseInfo,Bytes]("match requires variant/Option/Result"); }
+    return err[CaseInfo,Bytes]("unknown match case");
+}
+fn validate_match(units: &Seq[CoreAst.Module], unit: Int, value: &CoreBackendTypes.Ty,
+    arms: &Seq[CoreAst.MatchArm]) -> Result[Int,Bytes] {
+    let count: Int = cases(units,value);
+    if count < 0 { return err[Int,Bytes]("match requires variant/Option/Result"); } else {}
+    if count != length(arms) { return err[Int,Bytes]("non-exhaustive or duplicate match arms"); } else {}
+    for i in 0..count {
+        let case: CaseInfo = CaseInfo {name:"",payload:primitive(1),has_payload:false,pattern:""};
+        match arm_case(units,unit,value,&at(arms,i)) {
+            Result.Err(e) => { return err[Int,Bytes](e); },
+            Result.Ok(found) => { case = found; }
+        }
+        match at(arms,i).binder {
+            Option.Some(_) => { if !case.has_payload { return err[Int,Bytes]("match binder arity mismatch"); } else {} },
+            Option.None => { if case.has_payload { return err[Int,Bytes]("match binder arity mismatch"); } else {} }
+        }
+        for j in 0..i {
+            let prior: CoreAst.Span = CoreBackendTypes.last(&at(arms,j).case_name);
+            let name: Bytes = text(&at(units,unit),&prior);
+            if equal(&name,&case.name) { return err[Int,Bytes]("duplicate match arm"); } else {}
+        }
+    }
+    return ok[Int,Bytes](count);
+}
+fn emit_pattern(units: &Seq[CoreAst.Module], unit: Int, arm: &CoreAst.MatchArm,
+    info: &CaseInfo, borrowed: Bool, locals: &mut Seq[Local], live: &mut Seq[Int], out: &mut Bytes) -> Result[Int,Bytes] {
+    put(&mut out,&info.pattern);
+    match arm.binder {
+        Option.Some(n) => {
+            if local_index(&at(units,unit),locals,n) >= 0 { return err[Int,Bytes]("match binder shadows local"); } else {}
+            if borrowed { put(&mut out,&"(v_"); } else { put(&mut out,&"(mut v_"); }
+            let binding: Bytes = text(&at(units,unit),n);
+            put(&mut out,&binding); put(&mut out,&")");
+            let ty: CoreBackendTypes.Ty = copy_ty(&info.payload);
+            append_to[Local](&mut locals,Local {
+                name:CoreAst.Span {start:n.start,length:n.length,line:n.line},
+                ty:ty,borrowed:borrowed,mutable:false
+            });
+            append_to[Int](&mut live,1);
+        },
+        Option.None => {}
+    }
+    put(&mut out,&" => { ");
+    return ok[Int,Bytes](0);
+}
+
+fn stmt_frame(block: Int, before: Int) -> StmtFrame {
+    let ctl: Seq[Int] = seq[Int](5);
+    for i in 0..5 { append_to[Int](&mut ctl,0); }
+    return StmtFrame {block:block,before:before,ctl:ctl,snapshot:seq[Int](0),
+        left:seq[Int](0),snapshot_moves:seq[Moved](0),left_moves:seq[Moved](0),
+        scrut:primitive(1),scrut_borrowed:false};
+}
+fn check_loop_exit(work: &Seq[StmtFrame], live: &Seq[Int], moved: &Seq[Moved]) -> Result[Int,Bytes] {
+    for offset in 0..length(work) {
+        let index: Int = length(work) - offset - 1;
+        let phase: Int = at(at(work,index).ctl,1);
+        if phase == 3 || phase == 4 {
+            let count: Int = length(at(work,index).snapshot);
+            for local in 0..count {
+                if at(at(work,index).snapshot,local) != 0 && at(live,local) == 0 {
+                    return err[Int,Bytes]("bounded loop consumes an outer value at exit");
+                }
+            }
+            if !moves_subset(moved,&at(work,index).snapshot_moves,count) {
+                return err[Int,Bytes]("bounded loop consumes an outer field at exit");
+            }
+            return ok[Int,Bytes](0);
+        }
+    }
+    return err[Int,Bytes]("jump outside bounded loop");
+}
+
+fn compile_block(units: &Seq[CoreAst.Module], unit: Int, root: Int,
+    returned: &CoreBackendTypes.Ty, locals: &mut Seq[Local], live: &mut Seq[Int],
+    moved: &mut Seq[Moved], calls: &mut Seq[Int], proof_native: Bool,
+    function_name: &Bytes) -> Result[Body,Bytes] {
+    let out: Bytes = bytes(length(&at(units,unit).source) * 128 + 65536);
+    let work: Seq[StmtFrame] = seq[StmtFrame](length(&at(units,unit).blocks) * 3 + 128);
+    let loops: Seq[Int] = seq[Int](length(&at(units,unit).blocks) + 64);
+    let counter: Seq[Int] = seq[Int](1);
+    append_to[Int](&mut counter,0);
+    append_to[StmtFrame](&mut work,stmt_frame(root,length(locals)));
+    loop length(&at(units,unit).statements) * 8 + length(&at(units,unit).blocks) * 8 + 256 {
+        if length(&work) == 0 { return err[Body,Bytes]("malformed statement arena"); } else {}
+        let frame: StmtFrame = pop[StmtFrame](&mut work);
+        let cursor: Int = at(&frame.ctl,0);
+        let phase: Int = at(&frame.ctl,1);
+        if phase == 0 && (cursor == length(&at(&at(units,unit).blocks,frame.block).statements) ||
+            at(&frame.ctl,2) != 0) {
+            if at(&frame.ctl,2) != 0 && cursor < length(&at(&at(units,unit).blocks,frame.block).statements) {
+                return err[Body,Bytes]("unreachable statement after return or break");
+            } else {}
+            let terminated: Bool = at(&frame.ctl,2) != 0;
+            let state: Seq[Int] = lives(&live);
+            let moved_state: Seq[Moved] = copy_moves(&moved);
+            truncate[Local](&mut locals,frame.before);
+            truncate[Int](&mut live,frame.before);
+            clear_scoped_moves(&mut moved,frame.before);
+            if length(&work) == 0 { return ok[Body,Bytes](Body {code:out,returns:terminated}); } else {}
+            let parent: StmtFrame = pop[StmtFrame](&mut work);
+            let parent_phase: Int = at(&parent.ctl,1);
+            // The child frame includes loop/match binders. They do not belong
+            // to the parent continuation or to the next match arm.
+            truncate[Local](&mut locals,length(&parent.snapshot));
+            truncate[Int](&mut live,length(&parent.snapshot));
+            clear_scoped_moves(&mut moved,length(&parent.snapshot));
+            if parent_phase == 1 {
+                put(&mut out,&" } else { ");
+                restore(&mut live,&parent.snapshot);
+                restore_moves(&mut moved,&parent.snapshot_moves);
+                set_at[Int](&mut parent.ctl,1,2);
+                if terminated { set_at[Int](&mut parent.ctl,3,1); } else { set_at[Int](&mut parent.ctl,3,0); }
+                let no: Int = -1;
+                match at(&at(units,unit).statements,
+                    at(&at(&at(units,unit).blocks,parent.block).statements,at(&parent.ctl,0)).index).kind {
+                    CoreAst.StmtKind.Conditional(x) => { no = x.no.index; },
+                    CoreAst.StmtKind.Let(_) => {}, CoreAst.StmtKind.Assign(_) => {},
+                    CoreAst.StmtKind.AssignField(_) => {},
+                    CoreAst.StmtKind.Evaluate(_) => {}, CoreAst.StmtKind.Return(_) => {},
+                    CoreAst.StmtKind.Iterate(_) => {}, CoreAst.StmtKind.BoundedLoop(_) => {},
+                    CoreAst.StmtKind.Break => {}, CoreAst.StmtKind.Continue => {}, CoreAst.StmtKind.Match(_) => {}
+                }
+                if no < 0 { return err[Body,Bytes]("invalid conditional frame"); } else {}
+                append_to[StmtFrame](&mut work,StmtFrame {
+                    block:parent.block,before:parent.before,ctl:parent.ctl,
+                    snapshot:parent.snapshot,left:state,
+                    snapshot_moves:parent.snapshot_moves,left_moves:moved_state,
+                    scrut:parent.scrut,scrut_borrowed:parent.scrut_borrowed
+                });
+                append_to[StmtFrame](&mut work,stmt_frame(no,length(locals)));
+            } else if parent_phase == 2 {
+                for i in 0..length(&parent.snapshot) {
+                    if at(&state,i) == 0 || at(&parent.left,i) == 0 { set_at[Int](&mut live,i,0); } else {}
+                }
+                merge_moves(&mut moved,&parent.left_moves,length(&parent.snapshot));
+                put(&mut out,&" }\n");
+                set_at[Int](&mut parent.ctl,1,0);
+                let next_statement: Int = at(&parent.ctl,0)+1;
+                set_at[Int](&mut parent.ctl,0,next_statement);
+                if terminated && at(&parent.ctl,3) != 0 { set_at[Int](&mut parent.ctl,2,1); } else {}
+                append_to[StmtFrame](&mut work,parent);
+            } else if parent_phase == 3 || parent_phase == 4 {
+                for i in 0..length(&parent.snapshot) {
+                    if at(&parent.snapshot,i) != 0 && at(&state,i) == 0 {
+                        return err[Body,Bytes]("bounded loop can consume a variable on a later iteration");
+                    } else {}
+                }
+                if !moves_subset(&moved_state,&parent.snapshot_moves,length(&parent.snapshot)) {
+                    return err[Body,Bytes]("bounded loop can consume a field on a later iteration");
+                } else {}
+                restore(&mut live,&parent.snapshot);
+                restore_moves(&mut moved,&parent.snapshot_moves);
+                pop[Int](&mut loops);
+                if parent_phase == 3 { put(&mut out,&" }\n"); }
+                else {
+                    put(&mut out,&" } if !_ral_done_");
+                    put_number(&mut out,at(&parent.ctl,4));
+                    put(&mut out,&" { return Err(\"resource: loop iteration limit exhausted\".into()); }\n");
+                }
+                set_at[Int](&mut parent.ctl,1,0);
+                let next_statement: Int = at(&parent.ctl,0)+1;
+                set_at[Int](&mut parent.ctl,0,next_statement);
+                append_to[StmtFrame](&mut work,parent);
+            } else if parent_phase == 5 {
+                let aggregate: Seq[Int] = parent.left;
+                let aggregate_moves: Seq[Moved] = parent.left_moves;
+                if at(&parent.ctl,4) == 0 {
+                    aggregate = state;
+                    aggregate_moves = copy_moves(&moved);
+                }
+                else {
+                    for i in 0..length(&parent.snapshot) {
+                        if at(&state,i) == 0 { set_at[Int](&mut aggregate,i,0); } else {}
+                    }
+                }
+                if at(&parent.ctl,4) != 0 {
+                    merge_moves(&mut aggregate_moves,&moved,length(&parent.snapshot));
+                } else {}
+                if !terminated { set_at[Int](&mut parent.ctl,3,0); } else {}
+                let arm: Int = at(&parent.ctl,4)+1;
+                match at(&at(units,unit).statements,
+                    at(&at(&at(units,unit).blocks,parent.block).statements,at(&parent.ctl,0)).index).kind {
+                    CoreAst.StmtKind.Match(m) => {
+                        if arm < length(&m.arms) {
+                            put(&mut out,&" },");
+                            restore(&mut live,&parent.snapshot);
+                            restore_moves(&mut moved,&parent.snapshot_moves);
+                            let info: CaseInfo = CaseInfo {name:"",payload:primitive(1),has_payload:false,pattern:""};
+                            match arm_case(units,unit,&parent.scrut,&at(&m.arms,arm)) {
+                                Result.Ok(found) => { info = found; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                            }
+                            set_at[Int](&mut parent.ctl,4,arm);
+                            match emit_pattern(units,unit,&at(&m.arms,arm),&info,
+                                parent.scrut_borrowed,&mut locals,&mut live,&mut out) {
+                                Result.Ok(_) => {}, Result.Err(e) => { return err[Body,Bytes](e); }
+                            }
+                            let body: Int = at(&m.arms,arm).body.index;
+                            append_to[StmtFrame](&mut work,StmtFrame {
+                                block:parent.block,before:parent.before,ctl:parent.ctl,
+                                snapshot:parent.snapshot,left:aggregate,
+                                snapshot_moves:parent.snapshot_moves,left_moves:aggregate_moves,
+                                scrut:parent.scrut,scrut_borrowed:parent.scrut_borrowed
+                            });
+                            append_to[StmtFrame](&mut work,stmt_frame(body,length(locals)));
+                        } else {
+                            put(&mut out,&" } }\n");
+                            for i in 0..length(&parent.snapshot) {
+                                if at(&aggregate,i) == 0 { set_at[Int](&mut live,i,0); } else {}
+                            }
+                            merge_moves(&mut moved,&aggregate_moves,length(&parent.snapshot));
+                            set_at[Int](&mut parent.ctl,1,0);
+                            let next_statement: Int = at(&parent.ctl,0)+1;
+                            set_at[Int](&mut parent.ctl,0,next_statement);
+                            if at(&parent.ctl,3) != 0 { set_at[Int](&mut parent.ctl,2,1); } else {}
+                            append_to[StmtFrame](&mut work,StmtFrame {
+                                block:parent.block,before:parent.before,ctl:parent.ctl,
+                                snapshot:parent.snapshot,left:aggregate,
+                                snapshot_moves:parent.snapshot_moves,left_moves:aggregate_moves,
+                                scrut:parent.scrut,scrut_borrowed:parent.scrut_borrowed
+                            });
+                        }
+                    },
+                    CoreAst.StmtKind.Let(_) => {}, CoreAst.StmtKind.Assign(_) => {},
+                    CoreAst.StmtKind.AssignField(_) => {},
+                    CoreAst.StmtKind.Evaluate(_) => {}, CoreAst.StmtKind.Return(_) => {},
+                    CoreAst.StmtKind.Conditional(_) => {}, CoreAst.StmtKind.Iterate(_) => {},
+                    CoreAst.StmtKind.BoundedLoop(_) => {}, CoreAst.StmtKind.Break => {}, CoreAst.StmtKind.Continue => {}
+                }
+            } else { return err[Body,Bytes]("invalid block frame phase"); }
+        } else if phase != 0 { return err[Body,Bytes]("invalid block worklist state"); }
+        else {
+            let statement: Int = at(&at(&at(units,unit).blocks,frame.block).statements,cursor).index;
+            match at(&at(units,unit).statements,statement).kind {
+                CoreAst.StmtKind.Let(binding) => {
+                    if local_index(&at(units,unit),&locals,&binding.name) >= 0 { return err[Body,Bytes]("duplicate local"); } else {}
+                    let expected: CoreBackendTypes.Ty = primitive(1);
+                    match type_of(units,unit,binding.ty.index) {
+                        Result.Ok(t) => { expected = t; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    let value: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,binding.value.index,false,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { value = v; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    if !CoreBackendTypes.same(&value.ty,&expected) { return err[Body,Bytes]("type mismatch in let"); } else {}
+                    if value.borrowed { return err[Body,Bytes]("cannot store borrowed value"); } else {}
+                    put(&mut out,&"let mut v_");
+                    let variable: Bytes = text(&at(units,unit),&binding.name);
+                    put(&mut out,&variable); put(&mut out,&": ");
+                    put(&mut out,&expected.code); put(&mut out,&" = ");
+                    put(&mut out,&value.code); put(&mut out,&";\n");
+                    append_to[Local](&mut locals,Local {
+                        name:CoreAst.Span {start:binding.name.start,length:binding.name.length,line:binding.name.line},
+                        ty:expected,borrowed:false,mutable:false
+                    });
+                    append_to[Int](&mut live,1);
+                    set_at[Int](&mut frame.ctl,0,cursor+1);
+                    append_to[StmtFrame](&mut work,frame);
+                },
+                CoreAst.StmtKind.Assign(assignment) => {
+                    let local: Int = local_index(&at(units,unit),&locals,&assignment.name);
+                    if local < 0 { return err[Body,Bytes]("unknown variable"); } else {}
+                    if at(&locals,local).borrowed { return err[Body,Bytes]("cannot assign to borrowed binding"); } else {}
+                    let value: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,assignment.value.index,false,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { value = v; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    if !CoreBackendTypes.same(&value.ty,&at(&locals,local).ty) {
+                        return err[Body,Bytes]("type mismatch in assignment");
+                    } else {}
+                    if value.borrowed { return err[Body,Bytes]("cannot assign borrowed value"); } else {}
+                    set_at[Int](&mut live,local,1);
+                    clear_moves(&mut moved,local);
+                    put(&mut out,&"v_");
+                    let variable: Bytes = text(&at(units,unit),&assignment.name);
+                    put(&mut out,&variable); put(&mut out,&" = ");
+                    put(&mut out,&value.code); put(&mut out,&";\n");
+                    set_at[Int](&mut frame.ctl,0,cursor+1);
+                    append_to[StmtFrame](&mut work,frame);
+                },
+                CoreAst.StmtKind.AssignField(assignment) => {
+                    let target: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match assignment_field(units,unit,assignment.target.index,&locals,&live,&mut moved) {
+                        Result.Ok(v) => { target = v; },
+                        Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    let value: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,assignment.value.index,false,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { value = v; },
+                        Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    if !CoreBackendTypes.same(&value.ty,&target.ty) {
+                        return err[Body,Bytes]("type mismatch in assignment");
+                    } else {}
+                    let path: LocalPath = local_path(&at(units,unit),&locals,assignment.target.index);
+                    let key: Bytes = path_name(&at(units,unit),&path);
+                    if at(&live,path.slot) == 0 || moved_overlap(&moved,path.slot,&key) {
+                        return err[Body,Bytes]("use after move");
+                    } else {}
+                    if proof_native {
+                        let place: Bytes = effect_place(&at(units,unit),&locals,assignment.target.index);
+                        put(&mut out,&"/* ral.effects.v2 fn=");
+                        let module_name: Bytes = text(&at(units,unit),&at(units,unit).name);
+                        put(&mut out,&module_name); put(&mut out,&"."); put(&mut out,function_name);
+                        put(&mut out,&" write=assign dst="); put(&mut out,&place); put(&mut out,&" */ ");
+                    } else {}
+                    put(&mut out,&target.code); put(&mut out,&" = ");
+                    put(&mut out,&value.code); put(&mut out,&";\n");
+                    set_at[Int](&mut frame.ctl,0,cursor+1);
+                    append_to[StmtFrame](&mut work,frame);
+                },
+                CoreAst.StmtKind.Evaluate(id) => {
+                    let value: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,id.index,false,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { value = v; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    if value.borrowed { return err[Body,Bytes]("borrowed expression must be projected or matched"); } else {}
+                    put(&mut out,&"let _ = "); put(&mut out,&value.code); put(&mut out,&";\n");
+                    set_at[Int](&mut frame.ctl,0,cursor+1);
+                    append_to[StmtFrame](&mut work,frame);
+                },
+                CoreAst.StmtKind.Return(id) => {
+                    let value: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,id.index,false,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { value = v; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    if !CoreBackendTypes.same(&value.ty,returned) { return err[Body,Bytes]("return type mismatch"); } else {}
+                    if value.borrowed { return err[Body,Bytes]("cannot return borrowed value"); } else {}
+                    put(&mut out,&"return Ok("); put(&mut out,&value.code); put(&mut out,&");\n");
+                    set_at[Int](&mut frame.ctl,0,cursor+1);
+                    set_at[Int](&mut frame.ctl,2,1);
+                    // No ownership restrictions flow from a function return to
+                    // a later continuation. Loop exits validate outer ownership first.
+                    for local in 0..length(&live) { set_at[Int](&mut live,local,1); }
+                    truncate[Moved](&mut moved,0);
+                    append_to[StmtFrame](&mut work,frame);
+                },
+                CoreAst.StmtKind.Break => {
+                    if length(&loops) == 0 { return err[Body,Bytes]("break outside bounded loop"); } else {}
+                    match check_loop_exit(&work,&live,&moved) {
+                        Result.Ok(_) => {}, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    for local in 0..length(&live) { set_at[Int](&mut live,local,1); }
+                    truncate[Moved](&mut moved,0);
+                    let flag: Int = at(&loops,length(&loops)-1);
+                    if flag >= 0 {
+                        put(&mut out,&"_ral_done_"); put_number(&mut out,flag);
+                        put(&mut out,&"=true;");
+                    } else {}
+                    put(&mut out,&"break;\n");
+                    set_at[Int](&mut frame.ctl,0,cursor+1);
+                    set_at[Int](&mut frame.ctl,2,1);
+                    append_to[StmtFrame](&mut work,frame);
+                },
+                CoreAst.StmtKind.Continue => {
+                    if length(&loops) == 0 { return err[Body,Bytes]("continue outside bounded loop"); } else {}
+                    match check_loop_exit(&work,&live,&moved) {
+                        Result.Ok(_) => {}, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    for local in 0..length(&live) { set_at[Int](&mut live,local,1); }
+                    truncate[Moved](&mut moved,0);
+                    put(&mut out,&"continue;\n");
+                    set_at[Int](&mut frame.ctl,0,cursor+1);
+                    set_at[Int](&mut frame.ctl,2,1);
+                    append_to[StmtFrame](&mut work,frame);
+                },
+                CoreAst.StmtKind.Conditional(conditional) => {
+                    let value: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,conditional.condition.index,false,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { value = v; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    if value.ty.kind != 2 { return err[Body,Bytes]("if condition requires Bool"); } else {}
+                    put(&mut out,&"if "); put(&mut out,&value.code); put(&mut out,&" { ");
+                    set_at[Int](&mut frame.ctl,1,1);
+                    append_to[StmtFrame](&mut work,StmtFrame {
+                        block:frame.block,before:frame.before,ctl:frame.ctl,
+                        snapshot:lives(&live),left:frame.left,
+                        snapshot_moves:copy_moves(&moved),left_moves:frame.left_moves,
+                        scrut:frame.scrut,scrut_borrowed:frame.scrut_borrowed
+                    });
+                    append_to[StmtFrame](&mut work,stmt_frame(conditional.yes.index,length(locals)));
+                },
+                CoreAst.StmtKind.Iterate(iteration) => {
+                    let limit: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,iteration.limit.index,false,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { limit = v; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    if limit.ty.kind != 1 { return err[Body,Bytes]("for bound requires Int"); } else {}
+                    if local_index(&at(units,unit),&locals,&iteration.name) >= 0 {
+                        return err[Body,Bytes]("duplicate loop binding");
+                    } else {}
+                    let previous: Seq[Int] = lives(&live);
+                    append_to[Local](&mut locals,Local {
+                        name:CoreAst.Span {start:iteration.name.start,length:iteration.name.length,line:iteration.name.line},
+                        ty:primitive(1),borrowed:false,mutable:false
+                    });
+                    append_to[Int](&mut live,1);
+                    append_to[Int](&mut loops,-1);
+                    let binding: Bytes = text(&at(units,unit),&iteration.name);
+                    put(&mut out,&"for v_"); put(&mut out,&binding);
+                    put(&mut out,&" in host::count("); put(&mut out,&limit.code);
+                    put(&mut out,&")? { host::tick()?; let v_"); put(&mut out,&binding);
+                    put(&mut out,&" = v_"); put(&mut out,&binding);
+                    put(&mut out,&" as i64; ");
+                    set_at[Int](&mut frame.ctl,1,3);
+                    append_to[StmtFrame](&mut work,StmtFrame {
+                        block:frame.block,before:frame.before,ctl:frame.ctl,
+                        snapshot:previous,left:frame.left,
+                        snapshot_moves:copy_moves(&moved),left_moves:frame.left_moves,
+                        scrut:frame.scrut,scrut_borrowed:frame.scrut_borrowed
+                    });
+                    append_to[StmtFrame](&mut work,stmt_frame(iteration.body.index,length(locals)));
+                },
+                CoreAst.StmtKind.BoundedLoop(loop_value) => {
+                    let limit: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,loop_value.limit.index,false,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { limit = v; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    if limit.ty.kind != 1 { return err[Body,Bytes]("loop bound requires Int"); } else {}
+                    let flag: Int = at(&counter,0);
+                    set_at[Int](&mut counter,0,flag+1);
+                    append_to[Int](&mut loops,flag);
+                    put(&mut out,&"let mut _ral_done_"); put_number(&mut out,flag);
+                    put(&mut out,&"=false; for _ral_step in host::count(");
+                    put(&mut out,&limit.code); put(&mut out,&")? { host::tick()?; ");
+                    set_at[Int](&mut frame.ctl,1,4);
+                    set_at[Int](&mut frame.ctl,4,flag);
+                    append_to[StmtFrame](&mut work,StmtFrame {
+                        block:frame.block,before:frame.before,ctl:frame.ctl,
+                        snapshot:lives(&live),left:frame.left,
+                        snapshot_moves:copy_moves(&moved),left_moves:frame.left_moves,
+                        scrut:frame.scrut,scrut_borrowed:frame.scrut_borrowed
+                    });
+                    append_to[StmtFrame](&mut work,stmt_frame(loop_value.body.index,length(locals)));
+                },
+                CoreAst.StmtKind.Match(m) => {
+                    let borrowed: Bool = false;
+                    match at(&at(units,unit).expressions,m.value.index).kind {
+                        CoreAst.ExprKind.Variable(n) => {
+                            let pos: Int = local_index(&at(units,unit),&locals,n);
+                            if pos >= 0 && at(&locals,pos).borrowed { borrowed = true; } else {}
+                        },
+                        CoreAst.ExprKind.Field(_) => { borrowed = true; },
+                        CoreAst.ExprKind.Case(_) => { borrowed = true; },
+                        CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {},
+                        CoreAst.ExprKind.Text(_) => {}, CoreAst.ExprKind.Borrow(_) => {},
+                        CoreAst.ExprKind.Record(_) => {}, CoreAst.ExprKind.Call(_) => {},
+                        CoreAst.ExprKind.Unary(_) => {}, CoreAst.ExprKind.Binary(_) => {}
+                    }
+                    let scrut: Value = Value {ty:primitive(1),code:"",borrowed:false};
+                    match evaluate(units,unit,m.value.index,borrowed,&locals,&mut live,&mut moved,&mut calls,proof_native,function_name) {
+                        Result.Ok(v) => { scrut = v; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    match validate_match(units,unit,&scrut.ty,&m.arms) {
+                        Result.Err(e) => { return err[Body,Bytes](e); }, Result.Ok(_) => {}
+                    }
+                    put(&mut out,&"match "); put(&mut out,&scrut.code); put(&mut out,&" { ");
+                    let info: CaseInfo = CaseInfo {name:"",payload:primitive(1),has_payload:false,pattern:""};
+                    match arm_case(units,unit,&scrut.ty,&at(&m.arms,0)) {
+                        Result.Ok(found) => { info = found; }, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    let before: Seq[Int] = lives(&live);
+                    match emit_pattern(units,unit,&at(&m.arms,0),&info,
+                        scrut.borrowed,&mut locals,&mut live,&mut out) {
+                        Result.Ok(_) => {}, Result.Err(e) => { return err[Body,Bytes](e); }
+                    }
+                    set_at[Int](&mut frame.ctl,1,5);
+                    set_at[Int](&mut frame.ctl,3,1);
+                    set_at[Int](&mut frame.ctl,4,0);
+                    append_to[StmtFrame](&mut work,StmtFrame {
+                        block:frame.block,before:frame.before,ctl:frame.ctl,
+                        snapshot:before,left:frame.left,
+                        snapshot_moves:copy_moves(&moved),left_moves:frame.left_moves,
+                        scrut:scrut.ty,scrut_borrowed:scrut.borrowed
+                    });
+                    append_to[StmtFrame](&mut work,stmt_frame(at(&m.arms,0).body.index,length(locals)));
+                }
+            }
+        }
+    }
+    return err[Body,Bytes]("statement worklist budget exceeded");
+}
+
+fn type_vertex(units: &Seq[CoreAst.Module], owner: Int, declaration: Int, variant: Bool) -> Int {
+    let index: Int = declaration;
+    for i in 0..owner {
+        index = index + length(&at(units,i).records) + length(&at(units,i).variants);
+    }
+    if variant { index = index + length(&at(units,owner).records); } else {}
+    return index;
+}
+fn inline_edges(units: &Seq[CoreAst.Module], owner: Int, index: Int, source: Int,
+    edges: &mut Seq[Edge]) -> Result[Int,Bytes] {
+    let work: Seq[TypeWalk] = seq[TypeWalk](length(&at(units,owner).types) + 128);
+    append_to[TypeWalk](&mut work,TypeWalk {owner:owner,index:index});
+    loop length(&at(units,owner).types) * 2 + 128 {
+        if length(&work) == 0 { return ok[Int,Bytes](0); } else {}
+        let current: TypeWalk = pop[TypeWalk](&mut work);
+        match at(&at(units,current.owner).types,current.index).kind {
+            CoreAst.TypeKind.Named(named) => {
+                let target: Int = CoreBackendTypes.module_for(units,current.owner,named);
+                if target < 0 { return err[Int,Bytes]("unknown module in type"); } else {}
+                let short: CoreAst.Span = CoreBackendTypes.last(named);
+                let rec: Int = CoreBackendTypes.record_for(units,target,current.owner,&short);
+                let variant: Int = CoreBackendTypes.variant_for(units,target,current.owner,&short);
+                if rec >= 0 {
+                    append_to[Edge](&mut edges,Edge {source:source,target:type_vertex(units,target,rec,false)});
+                } else if variant >= 0 {
+                    append_to[Edge](&mut edges,Edge {source:source,target:type_vertex(units,target,variant,true)});
+                } else { return err[Int,Bytes]("unknown type"); }
+            },
+            CoreAst.TypeKind.Optional(child) => {
+                append_to[TypeWalk](&mut work,TypeWalk {owner:current.owner,index:child.index});
+            },
+            CoreAst.TypeKind.Outcome(pair) => {
+                append_to[TypeWalk](&mut work,TypeWalk {owner:current.owner,index:pair.first.index});
+                append_to[TypeWalk](&mut work,TypeWalk {owner:current.owner,index:pair.second.index});
+            },
+            CoreAst.TypeKind.Sequence(_) => {},
+            CoreAst.TypeKind.Integer => {}, CoreAst.TypeKind.Boolean => {},
+            CoreAst.TypeKind.ByteString => {}, CoreAst.TypeKind.ProcessValue => {}
+        }
+    }
+    return err[Int,Bytes]("type nesting exceeds core limit");
+}
+fn acyclic(vertices: Int, edges: &Seq[Edge]) -> Result[Int,Bytes] {
+    let marks: Seq[Int] = seq[Int](vertices);
+    let heads: Seq[Int] = seq[Int](vertices);
+    let next: Seq[Int] = seq[Int](length(edges));
+    for i in 0..vertices { append_to[Int](&mut heads,-1); }
+    for i in 0..length(edges) { append_to[Int](&mut next,-1); }
+    // Reverse insertion preserves the original outgoing-edge traversal order.
+    for offset in 0..length(edges) {
+        let edge: Int = length(edges) - offset - 1;
+        let source: Int = at(edges,edge).source;
+        set_at[Int](&mut next,edge,at(&heads,source));
+        set_at[Int](&mut heads,source,edge);
+    }
+    let stack: Seq[GraphFrame] = seq[GraphFrame](vertices+1);
+    for i in 0..vertices { append_to[Int](&mut marks,0); }
+    for root in 0..vertices {
+        if at(&marks,root) == 0 {
+            append_to[GraphFrame](&mut stack,GraphFrame {node:root,cursor:at(&heads,root)});
+            set_at[Int](&mut marks,root,1);
+            loop vertices + length(edges) + 1 {
+                if length(&stack) == 0 { break; } else {}
+                let frame: GraphFrame = pop[GraphFrame](&mut stack);
+                let cursor: Int = frame.cursor;
+                if cursor == -1 {
+                    set_at[Int](&mut marks,frame.node,2);
+                } else {
+                    let target: Int = at(edges,cursor).target;
+                    append_to[GraphFrame](&mut stack,GraphFrame {node:frame.node,cursor:at(&next,cursor)});
+                    if at(&marks,target) == 1 {
+                        return err[Int,Bytes]("recursive type or function: explicit bounded iteration required");
+                    } else {}
+                    if at(&marks,target) == 0 {
+                        if length(&stack) >= 128 { return err[Int,Bytes]("type/call chain exceeds 128"); } else {}
+                        set_at[Int](&mut marks,target,1);
+                        append_to[GraphFrame](&mut stack,GraphFrame {node:target,cursor:at(&heads,target)});
+                    } else {}
+                }
+            }
+            if length(&stack) != 0 { return err[Int,Bytes]("cycle worklist budget exceeded"); } else {}
+        } else {}
+    }
+    return ok[Int,Bytes](0);
+}
+fn reserved(unit: &CoreAst.Module, span: &CoreAst.Span) -> Bool {
+    return CoreBackendTypes.eq_token(unit,span,&"Int") || CoreBackendTypes.eq_token(unit,span,&"Bool") ||
+        CoreBackendTypes.eq_token(unit,span,&"Bytes") || CoreBackendTypes.eq_token(unit,span,&"Process") ||
+        CoreBackendTypes.eq_token(unit,span,&"Seq") || CoreBackendTypes.eq_token(unit,span,&"Option") ||
+        CoreBackendTypes.eq_token(unit,span,&"Result");
+}
+fn check_declarations(units: &Seq[CoreAst.Module]) -> Result[Int,Bytes] {
+    for i in 0..length(units) {
+        for j in 0..i {
+            if CoreBackendTypes.eq_span(&at(units,i),&at(units,i).name,&at(units,j),&at(units,j).name) {
+                return err[Int,Bytes]("duplicate module");
+            } else {}
+        }
+        for j in 0..length(&at(units,i).records) {
+            if reserved(&at(units,i),&at(&at(units,i).records,j).name) {
+                return err[Int,Bytes]("reserved declaration name");
+            } else {}
+            if length(&at(&at(units,i).records,j).fields) == 0 { return err[Int,Bytes]("empty record rejected"); } else {}
+            for k in 0..j {
+                if CoreBackendTypes.eq_span(&at(units,i),&at(&at(units,i).records,j).name,
+                    &at(units,i),&at(&at(units,i).records,k).name) { return err[Int,Bytes]("duplicate declaration"); } else {}
+            }
+            for k in 0..length(&at(&at(units,i).records,j).fields) {
+                for earlier in 0..k {
+                    if CoreBackendTypes.eq_span(&at(units,i),&at(&at(&at(units,i).records,j).fields,k).name,
+                        &at(units,i),&at(&at(&at(units,i).records,j).fields,earlier).name) {
+                        return err[Int,Bytes]("duplicate field");
+                    } else {}
+                }
+                match type_of(units,i,at(&at(&at(units,i).records,j).fields,k).ty.index) {
+                    Result.Ok(_) => {}, Result.Err(e) => { return err[Int,Bytes](e); }
+                }
+            }
+        }
+        for j in 0..length(&at(units,i).variants) {
+            if reserved(&at(units,i),&at(&at(units,i).variants,j).name) {
+                return err[Int,Bytes]("reserved declaration name");
+            } else {}
+            if length(&at(&at(units,i).variants,j).cases) == 0 { return err[Int,Bytes]("empty variant rejected"); } else {}
+            if CoreBackendTypes.record_for(units,i,i,&at(&at(units,i).variants,j).name) >= 0 {
+                return err[Int,Bytes]("duplicate declaration");
+            } else {}
+            for k in 0..j {
+                if CoreBackendTypes.eq_span(&at(units,i),&at(&at(units,i).variants,j).name,
+                    &at(units,i),&at(&at(units,i).variants,k).name) { return err[Int,Bytes]("duplicate declaration"); } else {}
+            }
+            for k in 0..length(&at(&at(units,i).variants,j).cases) {
+                for earlier in 0..k {
+                    if CoreBackendTypes.eq_span(&at(units,i),&at(&at(&at(units,i).variants,j).cases,k).name,
+                        &at(units,i),&at(&at(&at(units,i).variants,j).cases,earlier).name) {
+                        return err[Int,Bytes]("duplicate case");
+                    } else {}
+                }
+                match at(&at(&at(units,i).variants,j).cases,k).payload {
+                    Option.Some(id) => {
+                        match type_of(units,i,id.index) {
+                            Result.Ok(_) => {}, Result.Err(e) => { return err[Int,Bytes](e); }
+                        }
+                    },
+                    Option.None => {}
+                }
+            }
+        }
+        for j in 0..length(&at(units,i).functions) {
+            let f: CoreAst.Span = CoreAst.Span {
+                start:at(&at(units,i).functions,j).name.start,
+                length:at(&at(units,i).functions,j).name.length,
+                line:at(&at(units,i).functions,j).name.line
+            };
+            if CoreBackendTypes.record_for(units,i,i,&f) >= 0 ||
+                CoreBackendTypes.variant_for(units,i,i,&f) >= 0 { return err[Int,Bytes]("duplicate declaration"); } else {}
+            for k in 0..j {
+                if CoreBackendTypes.eq_span(&at(units,i),&f,&at(units,i),&at(&at(units,i).functions,k).name) {
+                    return err[Int,Bytes]("duplicate declaration");
+                } else {}
+            }
+            for k in 0..length(&at(&at(units,i).functions,j).parameters) {
+                for earlier in 0..k {
+                    if CoreBackendTypes.eq_span(&at(units,i),&at(&at(&at(units,i).functions,j).parameters,k).name,
+                        &at(units,i),&at(&at(&at(units,i).functions,j).parameters,earlier).name) {
+                        return err[Int,Bytes]("duplicate parameter");
+                    } else {}
+                }
+                let parameter: CoreBackendTypes.Ty = primitive(1);
+                match type_of(units,i,at(&at(&at(units,i).functions,j).parameters,k).ty.index) {
+                    Result.Ok(t) => { parameter = t; }, Result.Err(e) => { return err[Int,Bytes](e); }
+                }
+                let mode: Int = at(&at(&at(units,i).functions,j).parameters,k).mode;
+                if mode < 0 || mode > 2 ||
+                    (mode > 0 && (parameter.kind == 1 || parameter.kind == 2 || parameter.kind == 4)) ||
+                    (mode == 2 && (parameter.kind == 6 || parameter.kind == 7)) {
+                    return err[Int,Bytes]("borrowed parameters restricted to owned containers/nominals; Option/Result only immutable");
+                } else {}
+            }
+            match type_of(units,i,at(&at(units,i).functions,j).result.index) {
+                Result.Ok(_) => {}, Result.Err(e) => { return err[Int,Bytes](e); }
+            }
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+
+pub fn generate(units: &Seq[CoreAst.Module], order: &Seq[Int], root: Int, proof_native: Bool) -> Result[Bytes,Bytes] {
+    if root < 0 || root >= length(units) || length(order) != length(units) {
+        return err[Bytes,Bytes]("invalid module closure");
+    } else {}
+    let selected: Seq[Int] = seq[Int](length(units));
+    for i in 0..length(units) { append_to[Int](&mut selected,0); }
+    for i in 0..length(order) {
+        let module_index: Int = at(order,i);
+        if module_index < 0 || module_index >= length(units) { return err[Bytes,Bytes]("invalid module postorder"); } else {}
+        if at(&selected,module_index) != 0 { return err[Bytes,Bytes]("duplicate module in postorder"); } else {}
+        set_at[Int](&mut selected,module_index,1);
+    }
+    match check_declarations(units) {
+        Result.Ok(_) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); }
+    }
+    let type_count: Int = 0;
+    let function_count: Int = 0;
+    let type_nodes: Int = 0;
+    let expression_nodes: Int = 0;
+    for i in 0..length(units) {
+        type_count = type_count + length(&at(units,i).records) + length(&at(units,i).variants);
+        type_nodes = type_nodes + length(&at(units,i).types);
+        expression_nodes = expression_nodes + length(&at(units,i).expressions);
+        function_count = function_count + length(&at(units,i).functions);
+    }
+    let type_edges: Seq[Edge] = seq[Edge](type_nodes + 256);
+    for i in 0..length(units) {
+        for j in 0..length(&at(units,i).records) {
+            let source: Int = type_vertex(units,i,j,false);
+            for k in 0..length(&at(&at(units,i).records,j).fields) {
+                match inline_edges(units,i,at(&at(&at(units,i).records,j).fields,k).ty.index,source,&mut type_edges) {
+                    Result.Ok(_) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); }
+                }
+            }
+        }
+        for j in 0..length(&at(units,i).variants) {
+            let source: Int = type_vertex(units,i,j,true);
+            for k in 0..length(&at(&at(units,i).variants,j).cases) {
+                match at(&at(&at(units,i).variants,j).cases,k).payload {
+                    Option.Some(id) => {
+                        match inline_edges(units,i,id.index,source,&mut type_edges) {
+                            Result.Ok(_) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); }
+                        }
+                    },
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    match acyclic(type_count,&type_edges) {
+        Result.Ok(_) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); }
+    }
+    // Lazy storage keeps the actual artifact bounded without rejecting an oversized estimate.
+    let code: Bytes = bytes(67108864);
+    let call_edges: Seq[Edge] = seq[Edge](expression_nodes + 256);
+    for position in 0..length(order) {
+        let unit: Int = at(order,position);
+        put(&mut code,&"mod m_");
+        let module_name: Bytes = text(&at(units,unit),&at(units,unit).name);
+        put(&mut code,&module_name);
+        put(&mut code,&" { use crate::host;\n");
+        for j in 0..length(&at(units,unit).records) {
+            put(&mut code,&"pub struct t_");
+            let struct_name: Bytes = text(&at(units,unit),&at(&at(units,unit).records,j).name);
+            put(&mut code,&struct_name);
+            put(&mut code,&" {");
+            for k in 0..length(&at(&at(units,unit).records,j).fields) {
+                put(&mut code,&"pub f_");
+                let field_name: Bytes = text(&at(units,unit),&at(&at(&at(units,unit).records,j).fields,k).name);
+                put(&mut code,&field_name); put(&mut code,&": ");
+                match type_of(units,unit,at(&at(&at(units,unit).records,j).fields,k).ty.index) {
+                    Result.Ok(ty) => { put(&mut code,&ty.code); },
+                    Result.Err(e) => { return err[Bytes,Bytes](e); }
+                }
+                put(&mut code,&",");
+            }
+            put(&mut code,&"}\n");
+        }
+        for j in 0..length(&at(units,unit).variants) {
+            put(&mut code,&"#[allow(non_camel_case_types)] pub enum t_");
+            let enum_name: Bytes = text(&at(units,unit),&at(&at(units,unit).variants,j).name);
+            put(&mut code,&enum_name); put(&mut code,&" {");
+            for k in 0..length(&at(&at(units,unit).variants,j).cases) {
+                put(&mut code,&"c_");
+                let case_name: Bytes = text(&at(units,unit),&at(&at(&at(units,unit).variants,j).cases,k).name);
+                put(&mut code,&case_name);
+                match at(&at(&at(units,unit).variants,j).cases,k).payload {
+                    Option.Some(id) => {
+                        put(&mut code,&"(");
+                        match type_of(units,unit,id.index) {
+                            Result.Ok(ty) => { put(&mut code,&ty.code); },
+                            Result.Err(e) => { return err[Bytes,Bytes](e); }
+                        }
+                        put(&mut code,&")");
+                    },
+                    Option.None => {}
+                }
+                put(&mut code,&",");
+            }
+            put(&mut code,&"}\n");
+        }
+        for j in 0..length(&at(units,unit).functions) {
+            let locals: Seq[Local] = seq[Local](length(&at(units,unit).statements) + 256);
+            let live: Seq[Int] = seq[Int](length(&at(units,unit).statements) + 256);
+            let moved: Seq[Moved] = seq[Moved](length(&at(units,unit).expressions) + 256);
+            let targets: Seq[Int] = seq[Int](length(&at(units,unit).expressions) + 256);
+            put(&mut code,&"pub(super) fn fn_");
+            let function_name: Bytes = text(&at(units,unit),&at(&at(units,unit).functions,j).name);
+            put(&mut code,&function_name); put(&mut code,&"(");
+            for k in 0..length(&at(&at(units,unit).functions,j).parameters) {
+                let parameter: CoreBackendTypes.Ty = primitive(1);
+                match type_of(units,unit,at(&at(&at(units,unit).functions,j).parameters,k).ty.index) {
+                    Result.Ok(ty) => { parameter = ty; },
+                    Result.Err(e) => { return err[Bytes,Bytes](e); }
+                }
+                if k != 0 { put(&mut code,&","); } else {}
+                let mode: Int = at(&at(&at(units,unit).functions,j).parameters,k).mode;
+                if mode == 0 { put(&mut code,&"mut "); } else {}
+                put(&mut code,&"v_");
+                let variable: Bytes = text(&at(units,unit),&at(&at(&at(units,unit).functions,j).parameters,k).name);
+                put(&mut code,&variable); put(&mut code,&": ");
+                if mode == 1 && parameter.kind == 3 { put(&mut code,&"&[u8]"); }
+                else {
+                    if mode == 1 { put(&mut code,&"&"); } else {}
+                    if mode == 2 { put(&mut code,&"&mut "); } else {}
+                    put(&mut code,&parameter.code);
+                }
+                append_to[Local](&mut locals,Local {
+                    name:CoreAst.Span {
+                        start:at(&at(&at(units,unit).functions,j).parameters,k).name.start,
+                        length:at(&at(&at(units,unit).functions,j).parameters,k).name.length,
+                        line:at(&at(&at(units,unit).functions,j).parameters,k).name.line
+                    },ty:parameter,borrowed:mode != 0,mutable:mode == 2
+                });
+                append_to[Int](&mut live,1);
+            }
+            put(&mut code,&") -> host::R<");
+            let returned: CoreBackendTypes.Ty = primitive(1);
+            match type_of(units,unit,at(&at(units,unit).functions,j).result.index) {
+                Result.Ok(ty) => { returned = ty; },
+                Result.Err(e) => { return err[Bytes,Bytes](e); }
+            }
+            put(&mut code,&returned.code); put(&mut code,&"> { host::tick()?; ");
+            match compile_block(units,unit,at(&at(units,unit).functions,j).body.index,&returned,
+                &mut locals,&mut live,&mut moved,&mut targets,proof_native,&function_name) {
+                Result.Err(e) => {
+                    let owner_name: Bytes = text(&at(units,unit),&at(units,unit).name);
+                    let context: Bytes = bytes(length(&owner_name)+length(&function_name)+length(&e)+3);
+                    put(&mut context,&owner_name); put(&mut context,&".");
+                    put(&mut context,&function_name); put(&mut context,&": "); put(&mut context,&e);
+                    return err[Bytes,Bytes](context);
+                },
+                Result.Ok(body) => {
+                    if !body.returns { return err[Bytes,Bytes]("function can end without return"); } else {}
+                    put(&mut code,&body.code);
+                }
+            }
+            for k in 0..length(&targets) {
+                append_to[Edge](&mut call_edges,Edge {
+                    source:function_vertex(units,unit,j),target:at(&targets,k)
+                });
+            }
+            put(&mut code,&" }\n");
+        }
+        put(&mut code,&"}\n");
+    }
+    match acyclic(function_count,&call_edges) {
+        Result.Ok(_) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); }
+    }
+    let main: Bool = false;
+    for i in 0..length(&at(units,root).functions) {
+        if CoreBackendTypes.eq_token(&at(units,root),&at(&at(units,root).functions,i).name,&"main") &&
+            at(&at(units,root).functions,i).public &&
+            length(&at(&at(units,root).functions,i).parameters) == 0 {
+            let ret: CoreBackendTypes.Ty = primitive(1);
+            match type_of(units,root,at(&at(units,root).functions,i).result.index) {
+                Result.Err(e) => { return err[Bytes,Bytes](e); },
+                Result.Ok(t) => { ret = t; }
+            }
+            if ret.kind == 1 { main = true; } else {}
+        } else {}
+    }
+    if !main { return err[Bytes,Bytes]("root module requires `pub fn main() -> Int`"); } else {}
+    put(&mut code,&"fn main() { match m_");
+    let root_name: Bytes = text(&at(units,root),&at(units,root).name);
+    put(&mut code,&root_name);
+    put(&mut code,&"::fn_main() { Ok(code) if (0..=255).contains(&code) => std::process::exit(code as i32), Ok(_) => { eprintln!(\"resource: exit code out of range\"); std::process::exit(1); }, Err(e) => { eprintln!(\"{e}\"); std::process::exit(1); } } }\n");
+    return ok[Bytes,Bytes](code);
+}

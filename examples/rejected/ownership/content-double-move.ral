@@ -1,0 +1,6 @@
+type Amount = Int[-4, 4];
+type Total = Int[-12, 12];
+type Numbers = Seq[Amount, 3];
+fn DoubleMove(xs: Numbers) -> Total {
+    fold[Total](xs) + fold[Total](xs)
+}

@@ -1,0 +1,50 @@
+module Cursor;
+
+// Own the input bytes. Only the position changes during reading; the caller
+// holds an exclusive borrow for each operation that advances the cursor.
+pub record Cursor { input: Bytes; position: Int; }
+
+pub fn new(input: Bytes) -> Cursor {
+    return Cursor { input: input, position: 0 };
+}
+
+// A damaged or externally modified position is not a valid range. Subtract
+// only after checking position to avoid overflow in position + count.
+fn contains(cursor: &Cursor, count: Int) -> Bool {
+    if cursor.position < 0 || cursor.position > length(cursor.input) || count < 0 {
+        return false;
+    } else {}
+    return count <= length(cursor.input) - cursor.position;
+}
+
+pub fn remaining(cursor: &Cursor) -> Int {
+    if !contains(cursor, 0) { return fail[Int]("invalid byte cursor"); } else {}
+    return length(cursor.input) - cursor.position;
+}
+
+// Invalid requests fail before touching position, including an exhausted
+// single-byte read. A successful read consumes exactly the returned byte.
+pub fn read(cursor: &mut Cursor) -> Int {
+    if !contains(cursor, 1) { return fail[Int]("byte cursor exhausted"); } else {}
+    let byte: Int = get(cursor.input, cursor.position);
+    cursor.position = cursor.position + 1;
+    return byte;
+}
+
+// The result distinguishes a bad range from a legitimate zero-width range.
+// A rejected advance leaves the owned bytes and position unchanged.
+pub fn advance(cursor: &mut Cursor, count: Int) -> Result[Int,Bytes] {
+    if !contains(cursor, count) { return err[Int,Bytes]("invalid byte cursor range"); } else {}
+    cursor.position = cursor.position + count;
+    return ok[Int,Bytes](cursor.position);
+}
+
+// Return a bounded copy of exactly the consumed range; source bytes remain
+// owned by the cursor. Allocate the copy before advancing, so a failed copy
+// cannot silently consume bytes.
+pub fn take(cursor: &mut Cursor, count: Int) -> Result[Bytes,Bytes] {
+    if !contains(cursor, count) { return err[Bytes,Bytes]("invalid byte cursor range"); } else {}
+    let part: Bytes = slice(&cursor.input, cursor.position, count, count);
+    cursor.position = cursor.position + count;
+    return ok[Bytes,Bytes](part);
+}

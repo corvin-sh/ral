@@ -1,0 +1,40 @@
+module WideRegression;
+import "stdlib/wide.ral";
+
+fn expect(condition: Bool, message: &Bytes) -> Int {
+    if !condition { return fail[Int](message); }
+    return 0;
+}
+
+pub fn main() -> Int {
+    match Wide.parse_words(&"18446744073709551615", 64) {
+        Result.Ok(value) => {
+            expect(!value.negative, &"positive bigint sign");
+            expect(length(value.words) == 2 && at(value.words, 0) == 4294967295 && at(value.words, 1) == 4294967295, &"unsigned 64-bit limb boundary");
+        },
+        Result.Err(message) => { return fail[Int](&message); }
+    }
+    match Wide.parse_words(&"4294967296", 32) {
+        Result.Ok(value) => { return fail[Int]("accepted bigint outside bit width"); },
+        Result.Err(message) => {}
+    }
+    match Wide.parse_words(&"-0", 33) {
+        Result.Ok(value) => { expect(!value.negative && at(value.words, 0) == 0 && at(value.words, 1) == 0, &"negative zero normalization"); },
+        Result.Err(message) => { return fail[Int](&message); }
+    }
+    expect(Wide.integral_fits_i128(&"170141183460469231731687303715884105727", 0, 39), &"i128 maximum integral");
+    expect(!Wide.integral_fits_i128(&"170141183460469231731687303715884105728", 0, 39), &"i128 overflow rejected");
+    match Wide.decimal_raw(&"9223372036854775808", 0, 19, 0, 0, true, 0) {
+        Result.Ok(value) => { expect(value == -9223372036854775808, &"decimal i64 minimum"); },
+        Result.Err(message) => { return fail[Int](&message); }
+    }
+    match Wide.decimal_raw(&"9223372036854775808", 0, 19, 0, 0, false, 0) {
+        Result.Ok(value) => { return fail[Int]("accepted positive decimal overflow"); },
+        Result.Err(message) => {}
+    }
+    match Wide.maximum_decimal(8192) {
+        Result.Ok(value) => { write(&value); write("\n"); },
+        Result.Err(message) => { return fail[Int](&message); }
+    }
+    return 0;
+}

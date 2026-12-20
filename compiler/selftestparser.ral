@@ -1,0 +1,10 @@
+module SelftestParser;
+import "compiler/selftestparserdecl.ral";
+import "compiler/selftestparserexpr.ral";
+import "compiler/selftestparsernegative.ral";
+import "compiler/selftestparserast.ral";
+
+pub fn run() -> Int {
+    return SelftestParserDecl.run() + SelftestParserExpr.run() +
+        SelftestParserNegative.run() + SelftestParserAst.run();
+}

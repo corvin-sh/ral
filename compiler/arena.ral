@@ -1,0 +1,109 @@
+module Arena;
+import "compiler/ast.ral";
+
+// Program owns every allocation and source span. An ID is meaningful only with
+// its originating Program; all child IDs are checked before a node is appended.
+pub fn new_program(source: Bytes, capacity: Int) -> Ast.Program {
+    return Ast.Program {
+        source:source,normalized:seq[Ast.NormalizedName](capacity),
+        exprs:seq[Ast.Expr](capacity), crypto_nodes:seq[Ast.CryptoExpr](capacity),
+        types:seq[Ast.TypeDecl](capacity), functions:seq[Ast.Function](capacity),
+        tables:seq[Ast.Table](capacity), queries:seq[Ast.QueryDecl](capacity),
+        coordinators:seq[Ast.Coordinator](capacity), streams:seq[Ast.StreamDecl](capacity),
+        collections:seq[Ast.CollectionDecl](capacity), transactions:seq[Ast.MultiTransition](capacity),
+        routes:seq[Ast.Route](capacity), clients:seq[Ast.HttpClient](capacity),
+        queues:seq[Ast.Queue](capacity), jobs:seq[Ast.Job](capacity), stores:seq[Ast.ObjectStore](capacity),
+        evolutions:seq[Ast.Evolution](capacity), retentions:seq[Ast.Retention](capacity),
+        crypto:seq[Ast.CryptoDecl](capacity)
+    };
+}
+
+pub fn expr_index(program: &Ast.Program, id: Ast.ExprId) -> Int {
+    if id.index < 0 || id.index >= length(program.exprs) { return fail[Int]("invalid expression arena index"); } else { }
+    return id.index;
+}
+pub fn crypto_index(program: &Ast.Program, id: Ast.CryptoId) -> Int {
+    if id.index < 0 || id.index >= length(program.crypto_nodes) { return fail[Int]("invalid crypto arena index"); } else { }
+    return id.index;
+}
+fn good(program: &Ast.Program, id: Int) -> Bool {
+    return id >= 0 && id < length(program.exprs);
+}
+fn good_list(program: &Ast.Program, ids: &Seq[Ast.ExprId]) -> Bool {
+    for i in 0..length(ids) {
+        if !good(program,at(ids,i).index) { return false; } else { }
+    }
+    return true;
+}
+fn good_optional(program: &Ast.Program, optional: &Option[Ast.ExprId]) -> Bool {
+    match optional {
+        Option.Some(id) => { return good(program,id.index); },
+        Option.None => { return true; }
+    }
+}
+fn good_kind(program: &Ast.Program, kind: &Ast.ExprKind) -> Bool {
+    match kind {
+        Ast.ExprKind.Integer(n) => { return true; },
+        Ast.ExprKind.Boolean(b) => { return true; },
+        Ast.ExprKind.Variable(v) => { return true; },
+        Ast.ExprKind.Construct(v) => { return good_optional(program,&v.payload); },
+        Ast.ExprKind.Negative(id) => { return good(program,id.index); },
+        Ast.ExprKind.Not(id) => { return good(program,id.index); },
+        Ast.ExprKind.Record(v) => {
+            for i in 0..length(v.fields) {
+                if !good(program,at(v.fields,i).value.index) { return false; } else { }
+            }
+            return true;
+        },
+        Ast.ExprKind.Member(v) => { return good(program,v.value.index); },
+        Ast.ExprKind.Convert(v) => { return good(program,v.value.index); },
+        Ast.ExprKind.Narrow(v) => { return good(program,v.value.index); },
+        Ast.ExprKind.Decimal(v) => { return true; },
+        Ast.ExprKind.BigInt(v) => { return true; },
+        Ast.ExprKind.Rescale(v) => { return good(program,v.value.index); },
+        Ast.ExprKind.Round(v) => { return good(program,v.value.index); },
+        Ast.ExprKind.Multiply(v) => { return good(program,v.left.index) && good(program,v.right.index); },
+        Ast.ExprKind.Divide(v) => { return good(program,v.left.index) && good(program,v.right.index); },
+        Ast.ExprKind.Text(v) => { return true; },
+        Ast.ExprKind.BytesLiteral(v) => { return true; },
+        Ast.ExprKind.Collection(v) => {
+            for i in 0..length(v.items) {
+                if !good(program,at(v.items,i).key.index) ||
+                    !good_optional(program,&at(v.items,i).value) { return false; } else { }
+            }
+            return true;
+        },
+        Ast.ExprKind.CollectionOp(v) => {
+            return good(program,v.source.index) && good_optional(program,&v.other) && good_list(program,&v.args);
+        },
+        Ast.ExprKind.Length(v) => { return good(program,v.value.index); },
+        Ast.ExprKind.Binary(v) => { return good(program,v.left.index) && good(program,v.right.index); },
+        Ast.ExprKind.Call(v) => { return good_list(program,&v.args); },
+        Ast.ExprKind.If(v) => {
+            return good(program,v.condition.index) && good(program,v.yes.index) && good(program,v.no.index);
+        },
+        Ast.ExprKind.Match(v) => {
+            if !good(program,v.value.index) { return false; } else { }
+            for i in 0..length(v.arms) {
+                if !good(program,at(v.arms,i).value.index) { return false; } else { }
+            }
+            return true;
+        }
+    }
+}
+pub fn add_expr(program: &mut Ast.Program, kind: Ast.ExprKind, line: Int) -> Ast.ExprId {
+    if !good_kind(program,&kind) { return fail[Ast.ExprId]("expression child ID outside owning arena"); } else { }
+    let id: Ast.ExprId = Ast.ExprId {index:length(program.exprs)};
+    append_to[Ast.Expr](&mut program.exprs,Ast.Expr {kind:kind,line:line});
+    return id;
+}
+pub fn add_crypto(program: &mut Ast.Program, op: Ast.Span, args: Seq[Ast.CryptoId], line: Int) -> Ast.CryptoId {
+    for i in 0..length(args) {
+        if at(args,i).index < 0 || at(args,i).index >= length(program.crypto_nodes) {
+            return fail[Ast.CryptoId]("crypto child ID outside owning arena");
+        } else { }
+    }
+    let id: Ast.CryptoId = Ast.CryptoId {index:length(program.crypto_nodes)};
+    append_to[Ast.CryptoExpr](&mut program.crypto_nodes,Ast.CryptoExpr {op:op,args:args,line:line});
+    return id;
+}

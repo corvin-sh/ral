@@ -1,0 +1,22 @@
+// Every input and output collection is finite; operations are closed (no callbacks).
+// BINARY collect Add '[1,2]'; BINARY collect Join '[[1,7]]' '[[1,9]]'
+type Item = Int[-100, 100];
+type Key = Int[0, 10];
+type Big = Int[0, 9223372036854775807];
+collection Add: Seq[Item, 4] = add(3);
+collection Remove: Seq[Item, 4] = remove(2);
+collection Find: Seq[Item, 4] = find(2);
+collection Filter: Seq[Item, 4] = filter(2);
+collection SortAscending: Seq[Item, 4] = sort(asc);
+collection SortDescending: Seq[Item, 4] = sort(desc);
+collection Group: Seq[Item, 4] = group;
+collection Fold: Seq[Item, 4] = fold;
+collection BigFold: Seq[Big, 4] = fold;
+collection Unique: Set[Item, 4] = add(3);
+collection UniqueRemove: Set[Item, 4] = remove(2);
+collection MapAdd: Map[Key, Item, 4] = add(2, 9);
+collection MapRemove: Map[Key, Item, 4] = remove(2);
+collection MapFind: Map[Key, Item, 4] = find(2);
+collection MapFilter: Map[Key, Item, 4] = filter(2);
+collection MapFold: Map[Key, Item, 4] = fold;
+collection Join: Map[Key, Item, 4] = join;

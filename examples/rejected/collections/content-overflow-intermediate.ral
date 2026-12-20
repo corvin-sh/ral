@@ -1,0 +1,6 @@
+type Huge = Int[-9223372036854775807, 9223372036854775807];
+type Doubles = Seq[Huge, 3];
+// The final mathematical sum fits i64, but the native second prefix cannot.
+fn OverflowPrefix() -> Huge {
+    fold[Huge](items[Doubles](9223372036854775807, 1, -1))
+}

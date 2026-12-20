@@ -1,0 +1,508 @@
+module Codegen;
+import "compiler/ast.ral";
+import "compiler/crypto.ral";
+import "compiler/codegentypes.ral";
+import "compiler/codegenvalues.ral";
+import "compiler/codegenexpr.ral";
+import "compiler/codegendescriptors.ral";
+import "compiler/codegencli.ral";
+import "stdlib/buffers.ral";
+
+fn n(out: &mut Bytes, number: Int) -> Int {return CodegenTypes.add_number(&mut out,number);}
+fn q(program: &Ast.Program, out: &mut Bytes, name: &Ast.Span) -> Int {return CodegenTypes.quote(program,&mut out,name);}
+fn rust_type(program: &Ast.Program, out: &mut Bytes, name: &Ast.Span) -> Result[Int,Bytes] {
+    match CodegenTypes.rust_type(program,name) {
+        Result.Ok(text)=>{Buffers.append(&mut out,&text);return ok[Int,Bytes](0);},
+        Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+}
+fn from_value(program: &Ast.Program, out: &mut Bytes, name: &Ast.Span, source: &Bytes) -> Result[Int,Bytes] {
+    match CodegenValues.from_typed(program,name,source) {
+        Result.Ok(text)=>{Buffers.append(&mut out,&text);return ok[Int,Bytes](0);},
+        Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+}
+fn to_value(program: &Ast.Program, out: &mut Bytes, name: &Ast.Span, source: &Bytes) -> Result[Int,Bytes] {
+    match CodegenValues.to_typed(program,name,source) {
+        Result.Ok(text)=>{Buffers.append(&mut out,&text);return ok[Int,Bytes](0);},
+        Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+}
+fn expression(program: &Ast.Program, out: &mut Bytes, root: &Ast.ExprId,
+              env: &Seq[CodegenExpr.Binding], numeric: Bool) -> Result[Int,Bytes] {
+    if numeric {
+        match CodegenExpr.value(program,root,env) {
+            Result.Ok(text)=>{Buffers.append(&mut out,&text);return ok[Int,Bytes](0);},
+            Result.Err(problem)=>{return err[Int,Bytes](problem);}
+        }
+    }
+    match CodegenExpr.render(program,root,env) {
+        Result.Ok(value)=>{Buffers.append(&mut out,&value.rust);return ok[Int,Bytes](0);},
+        Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+}
+fn add_binding(program: &Ast.Program, env: &mut Seq[CodegenExpr.Binding], name: &Ast.Span,
+               rust: Bytes, ty: &Ast.Span, row: Bool) -> Int {
+    let label: Bytes = bytes(length(program.source)+8);
+    if row {Buffers.append(&mut label,"row.");}
+    CodegenTypes.add_name(program,&mut label,name);
+    let typename: Bytes = CodegenTypes.name(program,ty);
+    return append_to[CodegenExpr.Binding](&mut env,CodegenExpr.Binding {
+        name:label,rust:rust,ty:typename,boolean:CodegenTypes.is_name(program,ty,"Bool")});
+}
+fn indexed(prefix: &Bytes, i: Int, suffix: &Bytes) -> Bytes {
+    let out: Bytes = bytes(length(prefix)+length(suffix)+24);
+    Buffers.append(&mut out,prefix);n(&mut out,i);Buffers.append(&mut out,suffix);
+    return out;
+}
+fn quoted_text(out: &mut Bytes, text: &Bytes) -> Int {
+    let quoted: Bytes = Buffers.quote_rust(text,length(text)*4+16);
+    return Buffers.append(&mut out,&quoted);
+}
+fn prelude(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    Buffers.append(&mut out,"// Generated only after RAL verification; native expressions, not an AST interpreter.\n#![allow(unused_parens, unused_variables, dead_code)]\nuse ral_runtime::{Kind, Case, TypedValue, Apply, Check, Field, Rule, Transition, Table, Policy, BigInt, MultiTransition, RowBinding, Route, WireFormat, Queue, Job, WorkEffect, ObjectStore};\n");
+    for index in 0..length(program.types) {
+        match at(program.types,index).shape {
+            Ast.TypeShape.Record(record) => {
+                Buffers.append(&mut out,"#[derive(Clone, Copy, PartialEq, Eq)]\nstruct R");n(&mut out,index);
+                match CodegenTypes.borrowed(program,&at(program.types,index).name) {
+                    Result.Ok(yes)=>{if yes {Buffers.append(&mut out,"<'a>");}},
+                    Result.Err(e)=>{return err[Int,Bytes](e);}
+                }
+                Buffers.append(&mut out," {\n");
+                for i in 0..length(record.fields) {
+                    Buffers.append(&mut out,"  f");n(&mut out,i);Buffers.append(&mut out,": ");
+                    match rust_type(program,&mut out,&at(record.fields,i).ty) {
+                        Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+                    }
+                    Buffers.append(&mut out,",\n");
+                }
+                Buffers.append(&mut out,"}\n");
+            },
+            Ast.TypeShape.Text(shape) => {
+                Buffers.append(&mut out,"#[derive(Clone, Copy, PartialEq, Eq)]\nstruct S");n(&mut out,index);
+                Buffers.append(&mut out,"<'a>(&'a str);\n");
+            },
+            Ast.TypeShape.Bytes(shape) => {
+                Buffers.append(&mut out,"#[derive(Clone, Copy, PartialEq, Eq)]\nstruct S");n(&mut out,index);
+                Buffers.append(&mut out,"<'a>(&'a [u8]);\n");
+            },
+            Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+            Ast.TypeShape.Secret(shape)=>{},Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Option(item)=>{},
+            Ast.TypeShape.Result(pair)=>{},Ast.TypeShape.Collection(shape)=>{},Ast.TypeShape.Variant(cases)=>{}
+        }
+        let count: Int = 0;
+        match at(program.types,index).shape {
+            Ast.TypeShape.Option(item)=>{count=2;},Ast.TypeShape.Result(pair)=>{count=2;},
+            Ast.TypeShape.Variant(cases)=>{count=length(cases);},
+            Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+            Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+            Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Record(shape)=>{},Ast.TypeShape.Collection(shape)=>{}
+        }
+        if count>0 {
+            Buffers.append(&mut out,"#[derive(Clone, Copy, PartialEq, Eq)]\nenum U");n(&mut out,index);
+            match CodegenTypes.borrowed(program,&at(program.types,index).name) {
+                Result.Ok(yes)=>{if yes {Buffers.append(&mut out,"<'a>");}},
+                Result.Err(e)=>{return err[Int,Bytes](e);}
+            }
+            Buffers.append(&mut out," {\n");
+            for arm in 0..count {
+                Buffers.append(&mut out,"  C");n(&mut out,arm);
+                match at(program.types,index).shape {
+                    Ast.TypeShape.Option(item) => {if arm==1 {
+                        Buffers.append(&mut out,"(");
+                        match rust_type(program,&mut out,item) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+                        Buffers.append(&mut out,")");
+                    }},
+                    Ast.TypeShape.Result(pair) => {
+                        Buffers.append(&mut out,"(");
+                        if arm==0 {match rust_type(program,&mut out,&pair.ok_type) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }}
+                        else {match rust_type(program,&mut out,&pair.err_type) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }}
+                        Buffers.append(&mut out,")");
+                    },
+                    Ast.TypeShape.Variant(cases) => {
+                        match at(cases,arm).payload {
+                            Option.Some(ty) => {
+                                Buffers.append(&mut out,"(");
+                                match rust_type(program,&mut out,ty) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+                                Buffers.append(&mut out,")");
+                            },Option.None=>{}
+                        }
+                    },
+                    Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+                    Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+                    Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Record(shape)=>{},Ast.TypeShape.Collection(shape)=>{}
+                }
+                Buffers.append(&mut out,",\n");
+            }
+            Buffers.append(&mut out,"}\n");
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+fn invariants(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    for index in 0..length(program.types) {
+        match at(program.types,index).shape {
+            Ast.TypeShape.Record(record) => {
+                if length(record.invariants)>0 {
+                    let env: Seq[CodegenExpr.Binding] = seq[CodegenExpr.Binding](1);
+                    append_to[CodegenExpr.Binding](&mut env,CodegenExpr.Binding {
+                        name:"value",rust:"record",ty:CodegenTypes.name(program,&at(program.types,index).name),boolean:false});
+                    Buffers.append(&mut out,"fn check_record_");n(&mut out,index);
+                    Buffers.append(&mut out,"(wire: &TypedValue) -> bool {\n fn checked(wire: &TypedValue) -> Result<bool, &'static str> {\n  let record = ");
+                    match from_value(program,&mut out,&at(program.types,index).name,"wire") {
+                        Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+                    }
+                    Buffers.append(&mut out,";\n  Ok(");
+                    for ri in 0..length(record.invariants) {
+                        if ri>0 {Buffers.append(&mut out," && ");}
+                        Buffers.append(&mut out,"(");
+                        match expression(program,&mut out,&at(record.invariants,ri).expr,&env,false) {
+                            Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+                        }
+                        Buffers.append(&mut out,")");
+                    }
+                    Buffers.append(&mut out,")\n }\n checked(wire).unwrap_or(false)\n}\n");
+                }
+            },
+            Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+            Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+            Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Option(item)=>{},Ast.TypeShape.Result(shape)=>{},
+            Ast.TypeShape.Collection(shape)=>{},Ast.TypeShape.Variant(cases)=>{}
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+fn scalar(program: &Ast.Program, name: &Ast.Span) -> Bool {
+    if CodegenTypes.is_name(program,name,"Bool") {return true;}
+    for i in 0..length(program.types) {
+        if CodegenTypes.equal_name(program,name,&at(program.types,i).name) {
+            match at(program.types,i).shape {
+                Ast.TypeShape.Range(shape)=>{return true;},Ast.TypeShape.Enum(cases)=>{return true;},
+                Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},Ast.TypeShape.Text(shape)=>{},
+                Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},Ast.TypeShape.Option(item)=>{},
+                Ast.TypeShape.Result(shape)=>{},Ast.TypeShape.Record(shape)=>{},
+                Ast.TypeShape.Collection(shape)=>{},Ast.TypeShape.Variant(cases)=>{}
+            }
+        }
+    }
+    return false;
+}
+fn emit_function(program: &Ast.Program, out: &mut Bytes, index: Int,
+                 function: &Ast.Function) -> Result[Int,Bytes] {
+        let env: Seq[CodegenExpr.Binding] = seq[CodegenExpr.Binding](length(function.params)+1);
+        let borrowed: Bool = false;
+        match CodegenTypes.borrowed(program,&function.result) {Result.Ok(yes)=>{borrowed=yes;},Result.Err(e)=>{return err[Int,Bytes](e);} }
+        let is_scalar: Bool = scalar(program,&function.result);
+        for i in 0..length(function.params) {
+            add_binding(program,&mut env,&at(function.params,i).name,indexed("a",i,""),&at(function.params,i).ty,false);
+            match CodegenTypes.borrowed(program,&at(function.params,i).ty) {
+                Result.Ok(yes)=>{if yes {borrowed=true;}},Result.Err(e)=>{return err[Int,Bytes](e);}
+            }
+            if !scalar(program,&at(function.params,i).ty) {is_scalar=false;}
+        }
+        Buffers.append(&mut out,"fn f");n(&mut out,index);
+        if borrowed {Buffers.append(&mut out,"<'a>");}
+        Buffers.append(&mut out,"(");
+        for i in 0..length(function.params) {
+            if i>0 {Buffers.append(&mut out,", ");}
+            Buffers.append(&mut out,"a");n(&mut out,i);Buffers.append(&mut out,": ");
+            match rust_type(program,&mut out,&at(function.params,i).ty) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+        }
+        Buffers.append(&mut out,") -> ");
+        match rust_type(program,&mut out,&function.result) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+        Buffers.append(&mut out," {");
+        if is_scalar && (length(function.requires)>0 || length(function.ensures)>0) {
+            Buffers.append(&mut out,"\n");
+            for r in 0..length(function.requires) {
+                Buffers.append(&mut out,"  if !(");
+                match expression(program,&mut out,&at(function.requires,r).expr,&env,false) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+                Buffers.append(&mut out,") { panic!(");
+                let label: Bytes = bytes(length(program.source)+128);
+                Buffers.append(&mut label,"pure function ");CodegenTypes.add_name(program,&mut label,&function.name);
+                Buffers.append(&mut label," precondition ");CodegenTypes.add_name(program,&mut label,&at(function.requires,r).name);
+                Buffers.append(&mut label," failed");quoted_text(&mut out,&label);
+                Buffers.append(&mut out,"); }\n");
+            }
+            Buffers.append(&mut out,"  let result: i64 = ");
+            match expression(program,&mut out,&function.body,&env,true) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+            Buffers.append(&mut out,";\n");
+            let post: Seq[CodegenExpr.Binding] = seq[CodegenExpr.Binding](length(function.params)+1);
+            for i in 0..length(function.params) {
+                add_binding(program,&mut post,&at(function.params,i).name,indexed("a",i,""),&at(function.params,i).ty,false);
+            }
+            append_to[CodegenExpr.Binding](&mut post,CodegenExpr.Binding {
+                name:"result",rust:"result",ty:CodegenTypes.name(program,&function.result),
+                boolean:CodegenTypes.is_name(program,&function.result,"Bool")});
+            for r in 0..length(function.ensures) {
+                Buffers.append(&mut out,"  if !(");
+                match expression(program,&mut out,&at(function.ensures,r).expr,&post,false) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+                Buffers.append(&mut out,") { panic!(");
+                let label: Bytes = bytes(length(program.source)+128);
+                Buffers.append(&mut label,"pure function ");CodegenTypes.add_name(program,&mut label,&function.name);
+                Buffers.append(&mut label," postcondition ");CodegenTypes.add_name(program,&mut label,&at(function.ensures,r).name);
+                Buffers.append(&mut label," failed");quoted_text(&mut out,&label);
+                Buffers.append(&mut out,"); }\n");
+            }
+            Buffers.append(&mut out,"  result\n}");
+        } else {
+            Buffers.append(&mut out," ");
+            match expression(program,&mut out,&function.body,&env,true) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+            Buffers.append(&mut out," }");
+        }
+        Buffers.append(&mut out,"\n");
+    return ok[Int,Bytes](0);
+}
+fn functions(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    for index in 0..length(program.functions) {
+        match emit_function(program,&mut out,index,&at(program.functions,index)) {
+            Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+fn crypto_functions(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    for index in 0..length(program.crypto) {
+        let kind: Crypto.Checked = Crypto.Checked {class:0,max:0};
+        match Crypto.infer(program,&at(program.crypto,index),&at(program.crypto,index).body,0) {
+            Result.Ok(value)=>{kind=value;},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+        }
+        let rendered: Bytes = bytes(0);
+        match Crypto.render(program,&at(program.crypto,index),&at(program.crypto,index).body) {
+            Result.Ok(value)=>{rendered=value;},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+        }
+        if kind.class==2 {return err[Int,Bytes]("Secret cannot become a public crypto output");}
+        Buffers.append(&mut out,"fn crypto_");n(&mut out,index);
+        Buffers.append(&mut out,"(ctx: &ral_runtime::crypto::Context<'_>, a: &[&[u8]]) -> Result<ral_runtime::crypto::Output, ral_runtime::crypto::Error> {\n");
+        for i in 0..length(at(program.crypto,index).params) {
+            Buffers.append(&mut out,"let a");n(&mut out,i);Buffers.append(&mut out," = a[");n(&mut out,i);Buffers.append(&mut out,"];\n");
+        }
+        Buffers.append(&mut out,"Ok(ral_runtime::crypto::Output::");
+        if kind.class==1 {Buffers.append(&mut out,"Bytes(");}
+        else {Buffers.append(&mut out,"Bool(");}
+        Buffers.append(&mut out,&rendered);Buffers.append(&mut out,")) }\n");
+    }
+    return ok[Int,Bytes](0);
+}
+fn table_env(program: &Ast.Program, table: &Ast.Table, typed: Bool) -> Seq[CodegenExpr.Binding] {
+    let env: Seq[CodegenExpr.Binding] = seq[CodegenExpr.Binding](length(table.fields)+16);
+    for i in 0..length(table.fields) {
+        let rust: Bytes = indexed("row[",i,"]");
+        if typed {rust=indexed("r",i,"");}
+        add_binding(program,&mut env,&at(table.fields,i).name,rust,&at(table.fields,i).ty,true);
+    }
+    return env;
+}
+fn row_decoder(program: &Ast.Program, out: &mut Bytes, fields: &Seq[Ast.Field],
+               prefix: &Bytes, source: &Bytes) -> Result[Int,Bytes] {
+    for i in 0..length(fields) {
+        Buffers.append(&mut out," let ");Buffers.append(&mut out,prefix);n(&mut out,i);
+        Buffers.append(&mut out," = ");
+        match from_value(program,&mut out,&at(fields,i).ty,&indexed(source,i,"]")) {
+            Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+        }
+        Buffers.append(&mut out,";\n");
+    }
+    return ok[Int,Bytes](0);
+}
+fn transition_function(program: &Ast.Program, out: &mut Bytes, table: &Ast.Table,
+                       ti: Int, ai: Int, typed: Bool, action: &Ast.Transition) -> Result[Int,Bytes] {
+            let env: Seq[CodegenExpr.Binding] = seq[CodegenExpr.Binding](length(table.fields)+length(action.params)+16);
+            for fi in 0..length(table.fields) {
+                let rust: Bytes = indexed("row[",fi,"]");
+                if typed {rust=indexed("r",fi,"");}
+                add_binding(program,&mut env,&at(table.fields,fi).name,rust,&at(table.fields,fi).ty,true);
+            }
+            for pi in 0..length(action.params) {
+                let rust: Bytes = indexed("args[",pi,"]");
+                if typed {rust=indexed("a",pi,"");}
+                add_binding(program,&mut env,&at(action.params,pi).name,rust,&at(action.params,pi).ty,false);
+            }
+            Buffers.append(&mut out,"fn action_");n(&mut out,ti);Buffers.append(&mut out,"_");n(&mut out,ai);
+            if typed {
+                Buffers.append(&mut out,"(row: &[TypedValue], args: &[TypedValue], out: &mut [TypedValue]) -> Result<(), &'static str> {\n");
+                Buffers.append(&mut out," if row.len() != ");n(&mut out,length(table.fields));
+                Buffers.append(&mut out," || args.len() != ");n(&mut out,length(action.params));
+                Buffers.append(&mut out," || out.len() != row.len() { return Err(\"typed action arity mismatch\"); }\n");
+                match row_decoder(program,&mut out,&table.fields,"r","&row[") {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+                match row_decoder(program,&mut out,&action.params,"a","&args[") {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+            } else {
+                Buffers.append(&mut out,"(row: &[i64], args: &[i64], out: &mut [i64]) -> Result<(), &'static str> {\n");
+            }
+            for r in 0..length(action.requires) {
+                Buffers.append(&mut out,"  if !(");
+                match expression(program,&mut out,&at(action.requires,r).expr,&env,false) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+                Buffers.append(&mut out,") { return Err(");q(program,&mut out,&at(action.requires,r).name);
+                Buffers.append(&mut out,"); }\n");
+            }
+            for fi in 0..length(table.fields) {
+                let assignment: Int = -1;
+                for a in 0..length(action.assignments) {
+                    if CodegenTypes.equal_name(program,&at(action.assignments,a).field,&at(table.fields,fi).name) {assignment=a;break;}
+                }
+                Buffers.append(&mut out,"  let next_");n(&mut out,fi);
+                if assignment>=0 {
+                    if typed {
+                        Buffers.append(&mut out," = ");
+                        let body: Bytes = bytes(length(program.source)*32+4096);
+                        match expression(program,&mut body,&at(action.assignments,assignment).value,&env,true) {
+                            Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+                        }
+                        match to_value(program,&mut out,&at(table.fields,fi).ty,&body) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+                    } else {
+                        Buffers.append(&mut out,": i64 = ");
+                        match expression(program,&mut out,&at(action.assignments,assignment).value,&env,true) {
+                            Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+                        }
+                    }
+                } else if typed {
+                    Buffers.append(&mut out," = row[");n(&mut out,fi);Buffers.append(&mut out,"].clone()");
+                } else {
+                    Buffers.append(&mut out,": i64 = row[");n(&mut out,fi);Buffers.append(&mut out,"]");
+                }
+                Buffers.append(&mut out,";\n");
+            }
+            for fi in 0..length(table.fields) {
+                Buffers.append(&mut out,"  out[");n(&mut out,fi);Buffers.append(&mut out,"] = next_");n(&mut out,fi);Buffers.append(&mut out,";\n");
+            }
+            Buffers.append(&mut out,"  Ok(())\n}\n");
+    return ok[Int,Bytes](0);
+}
+fn table_function(program: &Ast.Program, out: &mut Bytes, ti: Int, table: &Ast.Table) -> Result[Int,Bytes] {
+        let typed: Bool = false;
+        match CodegenTypes.typed_table(program,table) {Result.Ok(value)=>{typed=value;},Result.Err(problem)=>{return err[Int,Bytes](problem);} }
+        let row_env: Seq[CodegenExpr.Binding] = table_env(program,table,typed);
+        for ri in 0..length(table.invariants) {
+            Buffers.append(&mut out,"fn rule_");n(&mut out,ti);Buffers.append(&mut out,"_");n(&mut out,ri);
+            if typed {
+                Buffers.append(&mut out,"(row: &[TypedValue]) -> bool {\n fn checked(row: &[TypedValue]) -> Result<bool, &'static str> {\n");
+                Buffers.append(&mut out,"  if row.len() != ");n(&mut out,length(table.fields));
+                Buffers.append(&mut out," { return Err(\"typed invariant arity mismatch\"); }\n");
+                match row_decoder(program,&mut out,&table.fields,"r","&row[") {
+                    Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+                }
+                Buffers.append(&mut out,"  Ok(");
+                match expression(program,&mut out,&at(table.invariants,ri).expr,&row_env,false) {
+                    Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+                }
+                Buffers.append(&mut out,")\n }\n checked(row).unwrap_or(false)\n}\n");
+            } else {
+                Buffers.append(&mut out,"(row: &[i64]) -> bool { ");
+                match expression(program,&mut out,&at(table.invariants,ri).expr,&row_env,false) {
+                    Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+                }
+                Buffers.append(&mut out," }\n");
+            }
+        }
+        for ai in 0..length(table.transitions) {
+            match transition_function(program,&mut out,table,ti,ai,typed,&at(table.transitions,ai)) {
+                Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+            }
+        }
+    return ok[Int,Bytes](0);
+}
+fn table_functions(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    for ti in 0..length(program.tables) {
+        match table_function(program,&mut out,ti,&at(program.tables,ti)) {
+            Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+fn multi_function(program: &Ast.Program, out: &mut Bytes, mi: Int,
+                  transaction: &Ast.MultiTransition) -> Result[Int,Bytes] {
+        let env: Seq[CodegenExpr.Binding] = seq[CodegenExpr.Binding](length(program.source)+16);
+        for ri in 0..length(transaction.rows) {
+            let ti: Int = -1;
+            for t in 0..length(program.tables) {
+                if CodegenTypes.equal_name(program,&at(program.tables,t).name,&at(transaction.rows,ri).table) {ti=t;break;}
+            }
+            if ti<0 {return err[Int,Bytes]("unknown transaction table during lowering");}
+            for fi in 0..length(at(program.tables,ti).fields) {
+                let name: Bytes = bytes(length(program.source)+8);
+                CodegenTypes.add_name(program,&mut name,&at(transaction.rows,ri).name);
+                Buffers.append(&mut name,".");
+                CodegenTypes.add_name(program,&mut name,&at(at(program.tables,ti).fields,fi).name);
+                let rust: Bytes = bytes(32768);Buffers.append(&mut rust,"rows[");n(&mut rust,ri);
+                Buffers.append(&mut rust,"][");n(&mut rust,fi);Buffers.append(&mut rust,"]");
+                append_to[CodegenExpr.Binding](&mut env,CodegenExpr.Binding {
+                    name:name,rust:rust,ty:CodegenTypes.name(program,&at(at(program.tables,ti).fields,fi).ty),
+                    boolean:CodegenTypes.is_name(program,&at(at(program.tables,ti).fields,fi).ty,"Bool")});
+            }
+        }
+        for pi in 0..length(transaction.params) {
+            add_binding(program,&mut env,&at(transaction.params,pi).name,indexed("args[",pi,"]"),
+                &at(transaction.params,pi).ty,false);
+        }
+        Buffers.append(&mut out,"fn multi_");n(&mut out,mi);
+        Buffers.append(&mut out,"(rows: &[&[i64]], args: &[i64], out: &mut [&mut [i64]]) -> Result<(), &'static str> {\n");
+        for r in 0..length(transaction.requires) {
+            Buffers.append(&mut out," if !(");
+            match expression(program,&mut out,&at(transaction.requires,r).expr,&env,false) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);} }
+            Buffers.append(&mut out,") { return Err(");q(program,&mut out,&at(transaction.requires,r).name);
+            Buffers.append(&mut out,"); }\n");
+        }
+        for ri in 0..length(transaction.rows) {
+            let ti: Int = -1;
+            for t in 0..length(program.tables) {
+                if CodegenTypes.equal_name(program,&at(program.tables,t).name,&at(transaction.rows,ri).table) {ti=t;break;}
+            }
+            if ti<0 {return err[Int,Bytes]("unknown transaction row during lowering");}
+            for fi in 0..length(at(program.tables,ti).fields) {
+                Buffers.append(&mut out," let next_");n(&mut out,ri);Buffers.append(&mut out,"_");n(&mut out,fi);
+                Buffers.append(&mut out,": i64 = ");
+                let assigned: Int = -1;
+                for a in 0..length(transaction.assignments) {
+                    if CodegenTypes.equal_name(program,&at(transaction.assignments,a).row,&at(transaction.rows,ri).name) &&
+                        CodegenTypes.equal_name(program,&at(transaction.assignments,a).field,&at(at(program.tables,ti).fields,fi).name) {
+                        assigned=a;break;
+                    }
+                }
+                if assigned>=0 {
+                    match expression(program,&mut out,&at(transaction.assignments,assigned).value,&env,true) {
+                        Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+                    }
+                } else {
+                    Buffers.append(&mut out,"rows[");n(&mut out,ri);Buffers.append(&mut out,"][");n(&mut out,fi);Buffers.append(&mut out,"]");
+                }
+                Buffers.append(&mut out,";\n");
+            }
+        }
+        for ri in 0..length(transaction.rows) {
+            let ti: Int = -1;
+            for t in 0..length(program.tables) {
+                if CodegenTypes.equal_name(program,&at(program.tables,t).name,&at(transaction.rows,ri).table) {ti=t;break;}
+            }
+            if ti<0 {return err[Int,Bytes]("unknown transaction row during lowering");}
+            for fi in 0..length(at(program.tables,ti).fields) {
+                Buffers.append(&mut out," out[");n(&mut out,ri);Buffers.append(&mut out,"][");n(&mut out,fi);
+                Buffers.append(&mut out,"] = next_");n(&mut out,ri);Buffers.append(&mut out,"_");n(&mut out,fi);Buffers.append(&mut out,";\n");
+            }
+        }
+        Buffers.append(&mut out," Ok(())\n}\n");
+    return ok[Int,Bytes](0);
+}
+fn multi_functions(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    for mi in 0..length(program.transactions) {
+        match multi_function(program,&mut out,mi,&at(program.transactions,mi)) {
+            Result.Ok(n)=>{},Result.Err(e)=>{return err[Int,Bytes](e);}
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+
+pub fn generate(program: &Ast.Program) -> Result[Bytes,Bytes] {
+    // The descriptor and CLI stages append only native Rust template/data.
+    // Every expression, value conversion and crypto check above runs in RAL.
+    match Crypto.check(program) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    let output: Bytes = bytes(length(program.source)*128+1048576);
+    match prelude(program,&mut output) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    match invariants(program,&mut output) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    match functions(program,&mut output) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    match crypto_functions(program,&mut output) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    match table_functions(program,&mut output) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    match multi_functions(program,&mut output) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    match CodegenDescriptors.emit(program,&mut output) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    match CodegenCli.emit(program,&mut output) {Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    return ok[Bytes,Bytes](output);
+}

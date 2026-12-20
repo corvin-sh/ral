@@ -1,0 +1,258 @@
+"""Caller-owned constructive proof/task inventory; registration alone is not admission."""
+
+CONSTRUCTIVE_PROOFS = {
+    "PureWorld": [
+        "PureWorld.compile_embed",
+        "PureWorld.step_world",
+        "PureWorld.execute_world",
+        "PureWorld.environment_injective",
+        "PureWorld.checkedList_injective",
+        "PureWorld.world_injective",
+        "PureWorld.outcome_injective",
+        "PureWorld.function_executes"
+    ],
+    "LibraryRunner": [],
+    "Constructive": [
+        "Constructive.Solution.exact",
+        "Constructive.Solution.solves",
+        "Constructive.Solution.executes"
+    ],
+    "ConstructiveSort": [
+        "Constructive.Sorting.sound",
+        "Constructive.Sorting.conditionalCertificate",
+        "Constructive.Sorting.keyMismatch_rejects",
+        "Constructive.Sorting.certificate",
+        "Constructive.Sorting.generate_definition",
+        "Constructive.Sorting.generate_function",
+        "Constructive.Sorting.generate_solves",
+        "Constructive.Sorting.Examples.firstProjection_certificate",
+        "Constructive.Sorting.Examples.secondProjection_certificate",
+        "Constructive.Sorting.Examples.manualFirst_certificate",
+        "Constructive.Sorting.Examples.ascendingFirst_sample",
+        "Constructive.Sorting.Examples.descendingSecond_sample"
+    ],
+    "ConstructivePipeline": [
+        "Constructive.Pipeline.Plan.sound",
+        "Constructive.Pipeline.complete_implementation"
+    ],
+    "ConstructivePipelineExamples": [
+        "Constructive.Pipeline.Examples.incrementCertificate",
+        "Constructive.Pipeline.Examples.incrementValid",
+        "Constructive.Pipeline.Examples.incrementCompatible",
+        "Constructive.Pipeline.Examples.arithmeticValid",
+        "Constructive.Pipeline.Examples.arithmeticDefinition_exact",
+        "Constructive.Pipeline.Examples.capacityIncrementCertificate",
+        "Constructive.Pipeline.Examples.capacityIncrementValid",
+        "Constructive.Pipeline.Examples.prepareCertificate",
+        "Constructive.Pipeline.Examples.appendCertificate",
+        "Constructive.Pipeline.Examples.prepareValid",
+        "Constructive.Pipeline.Examples.appendValid",
+        "Constructive.Pipeline.Examples.prepareAppendCompatible",
+        "Constructive.Pipeline.Examples.bufferValid",
+        "Constructive.Pipeline.Examples.bufferDefinition_exact",
+        "Constructive.Pipeline.Examples.impossibleIncrementCompatibility",
+        "Constructive.Pipeline.Examples.zeroCapacityRejected",
+        "Constructive.Pipeline.Examples.otherTaskRejected",
+        "Constructive.Pipeline.Examples.unavailablePremiseRejected",
+        "Constructive.Pipeline.Examples.replacementCertificateRejected"
+    ],
+    "ConstructiveObligations": [],
+    "ConstructiveProofs": [
+        "Constructive.Proofs.ascendingFirst",
+        "Constructive.Proofs.descendingSecond",
+        "Constructive.Proofs.manualFirst",
+        "Constructive.Proofs.arithmetic",
+        "Constructive.Proofs.buffer",
+        "Constructive.Proofs.parameterLaw",
+        "Constructive.Proofs.arithmeticPlanValid",
+        "Constructive.Proofs.bufferPlanValid"
+    ],
+    "ConstructiveRun": []
+}
+
+CONSTRUCTIVE_DEFINITIONS = [
+    "PureWorld.permissions",
+    "PureWorld.embed",
+    "PureWorld.stepWithWorld",
+    "PureWorld.outcomeWithWorld",
+    "LibraryCli.prepare",
+    "LibraryCli.schema",
+    "LibraryCli.emit",
+    "LibraryCli.observation",
+    "LibraryCli.run",
+    "LibraryCli.batch",
+    "LibraryCli.costs",
+    "Constructive.Solution",
+    "Constructive.Solution.function",
+    "Constructive.Sorting.Direction",
+    "Constructive.Sorting.Requested",
+    "Constructive.Sorting.Task",
+    "Constructive.Sorting.Task.specification",
+    "Constructive.Sorting.KeyLaw",
+    "Constructive.Sorting.keySpecification",
+    "Constructive.Sorting.Parameter",
+    "Constructive.Sorting.compare",
+    "Constructive.Sorting.order",
+    "Constructive.Sorting.implementation",
+    "Constructive.Sorting.definition",
+    "Constructive.Sorting.generate",
+    "Constructive.Sorting.Examples.Row",
+    "Constructive.Sorting.Examples.firstKey",
+    "Constructive.Sorting.Examples.secondKey",
+    "Constructive.Sorting.Examples.firstProjection",
+    "Constructive.Sorting.Examples.secondProjection",
+    "Constructive.Sorting.Examples.ascendingFirstTask",
+    "Constructive.Sorting.Examples.descendingSecondTask",
+    "Constructive.Sorting.Examples.ascendingFirstDefinition",
+    "Constructive.Sorting.Examples.descendingSecondDefinition",
+    "Constructive.Sorting.Examples.manualFirstDefinition",
+    "Constructive.Sorting.Examples.sampleRows",
+    "Constructive.Sorting.Examples.ascendingFirstExpected",
+    "Constructive.Sorting.Examples.descendingSecondExpected",
+    "Constructive.Sorting.Examples.firstParameter",
+    "Constructive.Sorting.Examples.secondParameter",
+    "Constructive.Sorting.Examples.ascendingFirst",
+    "Constructive.Sorting.Examples.descendingSecond",
+    "Constructive.Sorting.Examples.manualFirst",
+    "Constructive.Pipeline.Contract",
+    "Constructive.Pipeline.Contract.specification",
+    "Constructive.Pipeline.Component",
+    "Constructive.Pipeline.Component.specification",
+    "Constructive.Pipeline.Plan",
+    "Constructive.Pipeline.Plan.compile",
+    "Constructive.Pipeline.Plan.pre",
+    "Constructive.Pipeline.Plan.post",
+    "Constructive.Pipeline.Plan.contract",
+    "Constructive.Pipeline.Compatible",
+    "Constructive.Pipeline.Plan.Valid",
+    "Constructive.Pipeline.Plan.definition",
+    "Constructive.Pipeline.complete",
+    "Constructive.Pipeline.completeContract",
+    "Constructive.Pipeline.Examples.incrementDefinition",
+    "Constructive.Pipeline.Examples.incrementContract",
+    "Constructive.Pipeline.Examples.increment",
+    "Constructive.Pipeline.Examples.replacementIncrementDefinition",
+    "Constructive.Pipeline.Examples.unavailableIncrement",
+    "Constructive.Pipeline.Examples.arithmeticPlan",
+    "Constructive.Pipeline.Examples.plusTask",
+    "Constructive.Pipeline.Examples.arithmeticTask",
+    "Constructive.Pipeline.Examples.otherArithmeticTask",
+    "Constructive.Pipeline.Examples.arithmeticDefinition",
+    "Constructive.Pipeline.Examples.capacityIncrementDefinition",
+    "Constructive.Pipeline.Examples.capacityIncrementContract",
+    "Constructive.Pipeline.Examples.capacityIncrement",
+    "Constructive.Pipeline.Examples.Buffer",
+    "Constructive.Pipeline.Examples.AppendInput",
+    "Constructive.Pipeline.Examples.appendInput",
+    "Constructive.Pipeline.Examples.prepareDefinition",
+    "Constructive.Pipeline.Examples.prepareContract",
+    "Constructive.Pipeline.Examples.prepare",
+    "Constructive.Pipeline.Examples.appendDefinition",
+    "Constructive.Pipeline.Examples.appendContract",
+    "Constructive.Pipeline.Examples.append",
+    "Constructive.Pipeline.Examples.bufferPlan",
+    "Constructive.Pipeline.Examples.bufferTarget",
+    "Constructive.Pipeline.Examples.bufferTask",
+    "Constructive.Pipeline.Examples.bufferDefinition",
+    "Constructive.Pipeline.Examples.arithmeticSolution",
+    "Constructive.Pipeline.Examples.bufferSolution",
+    "Constructive.Obligations.AscendingFirst",
+    "Constructive.Obligations.DescendingSecond",
+    "Constructive.Obligations.ManualFirst",
+    "Constructive.Obligations.Arithmetic",
+    "Constructive.Obligations.Buffer",
+    "Constructive.Obligations.ParameterLaw",
+    "Constructive.Obligations.ArithmeticPlanValid",
+    "Constructive.Obligations.BufferPlanValid",
+    "Constructive.Cli.select"
+]
+
+CONSTRUCTIVE_REQUIREMENTS = [
+    {
+        "specification": "Ral.Constructive.Obligations.AscendingFirst",
+        "theorem": "Ral.Constructive.Proofs.ascendingFirst"
+    },
+    {
+        "specification": "Ral.Constructive.Obligations.DescendingSecond",
+        "theorem": "Ral.Constructive.Proofs.descendingSecond"
+    },
+    {
+        "specification": "Ral.Constructive.Obligations.ManualFirst",
+        "theorem": "Ral.Constructive.Proofs.manualFirst"
+    },
+    {
+        "specification": "Ral.Constructive.Obligations.Arithmetic",
+        "theorem": "Ral.Constructive.Proofs.arithmetic"
+    },
+    {
+        "specification": "Ral.Constructive.Obligations.Buffer",
+        "theorem": "Ral.Constructive.Proofs.buffer"
+    },
+    {
+        "specification": "Ral.Constructive.Obligations.ParameterLaw",
+        "theorem": "Ral.Constructive.Proofs.parameterLaw"
+    },
+    {
+        "specification": "Ral.Constructive.Obligations.ArithmeticPlanValid",
+        "theorem": "Ral.Constructive.Proofs.arithmeticPlanValid"
+    },
+    {
+        "specification": "Ral.Constructive.Obligations.BufferPlanValid",
+        "theorem": "Ral.Constructive.Proofs.bufferPlanValid"
+    }
+]
+
+CONSTRUCTIVE_TASK_DEFINITIONS = [
+    "Ral.Constructive.Sorting.Examples.ascendingFirstTask",
+    "Ral.Constructive.Sorting.Examples.descendingSecondTask",
+    "Ral.Constructive.Sorting.Examples.ascendingFirstDefinition",
+    "Ral.Constructive.Sorting.Examples.descendingSecondDefinition",
+    "Ral.Constructive.Sorting.Examples.manualFirstDefinition",
+    "Ral.Constructive.Sorting.Examples.firstProjection",
+    "Ral.Constructive.Sorting.Examples.secondProjection",
+    "Ral.Constructive.Pipeline.Examples.arithmeticTask",
+    "Ral.Constructive.Pipeline.Examples.bufferTask",
+    "Ral.Constructive.Pipeline.Examples.arithmeticPlan",
+    "Ral.Constructive.Pipeline.Examples.bufferPlan",
+    "Ral.Constructive.Pipeline.Examples.arithmeticDefinition",
+    "Ral.Constructive.Pipeline.Examples.bufferDefinition",
+    "Ral.Constructive.Pipeline.Examples.incrementDefinition",
+    "Ral.Constructive.Pipeline.Examples.capacityIncrementDefinition",
+    "Ral.Constructive.Pipeline.Examples.prepareDefinition",
+    "Ral.Constructive.Pipeline.Examples.appendDefinition"
+]
+
+CONSTRUCTIVE_CHALLENGE_EXCLUSIONS = [
+    "Ral.Constructive.Sorting.Examples.firstProjection_certificate",
+    "Ral.Constructive.Sorting.Examples.secondProjection_certificate",
+    "Ral.Constructive.Sorting.Examples.manualFirst_certificate",
+    "Ral.Constructive.Sorting.Examples.ascendingFirst_sample",
+    "Ral.Constructive.Sorting.Examples.descendingSecond_sample",
+    "Ral.Constructive.Pipeline.Examples.incrementCertificate",
+    "Ral.Constructive.Pipeline.Examples.incrementValid",
+    "Ral.Constructive.Pipeline.Examples.incrementCompatible",
+    "Ral.Constructive.Pipeline.Examples.arithmeticValid",
+    "Ral.Constructive.Pipeline.Examples.arithmeticDefinition_exact",
+    "Ral.Constructive.Pipeline.Examples.capacityIncrementCertificate",
+    "Ral.Constructive.Pipeline.Examples.capacityIncrementValid",
+    "Ral.Constructive.Pipeline.Examples.prepareCertificate",
+    "Ral.Constructive.Pipeline.Examples.appendCertificate",
+    "Ral.Constructive.Pipeline.Examples.prepareValid",
+    "Ral.Constructive.Pipeline.Examples.appendValid",
+    "Ral.Constructive.Pipeline.Examples.prepareAppendCompatible",
+    "Ral.Constructive.Pipeline.Examples.bufferValid",
+    "Ral.Constructive.Pipeline.Examples.bufferDefinition_exact",
+    "Ral.Constructive.Pipeline.Examples.impossibleIncrementCompatibility",
+    "Ral.Constructive.Pipeline.Examples.zeroCapacityRejected",
+    "Ral.Constructive.Pipeline.Examples.otherTaskRejected",
+    "Ral.Constructive.Pipeline.Examples.unavailablePremiseRejected",
+    "Ral.Constructive.Pipeline.Examples.replacementCertificateRejected",
+    "Ral.Constructive.Sorting.Examples.firstParameter",
+    "Ral.Constructive.Sorting.Examples.secondParameter",
+    "Ral.Constructive.Sorting.Examples.ascendingFirst",
+    "Ral.Constructive.Sorting.Examples.descendingSecond",
+    "Ral.Constructive.Sorting.Examples.manualFirst",
+    "Ral.Constructive.Pipeline.Examples.arithmeticSolution",
+    "Ral.Constructive.Pipeline.Examples.bufferSolution"
+]
+

@@ -1,0 +1,19 @@
+// Multiple ordered guards and contracts over the already-certified scalar ABI.
+type N = Int[0, 1000];
+fn choose(seed: N, ignored: N) -> N {
+  require seed_present: seed > 0;
+  require ignored_present: ignored > 0;
+  ensure unchanged: result == seed;
+  seed
+}
+fn positive(x: N) -> Bool { x > 0 }
+table Counter {
+  value: N;
+  transition bump(delta: N) {
+    require initialized: row.value > 0;
+    require positive: delta > 0;
+    require room: delta <= 1000 - row.value;
+    require lazy: false || positive(delta);
+    set value = choose(row.value + delta, delta);
+  }
+}

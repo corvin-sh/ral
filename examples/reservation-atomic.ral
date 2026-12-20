@@ -1,0 +1,17 @@
+// A reservation moves units between two distinct tables in one attempt.
+// The sum across the selected rows is proved to remain unchanged.
+type Units = Int[0, 1000000];
+table Stock {
+  available: Units;
+}
+table Reservation {
+  held: Units;
+}
+keyed transaction reserve(stock: Stock, reservation: Reservation)(units: Units) {
+  require positive: units > 0;
+  require sufficient: stock.available >= units;
+  require room: reservation.held + units <= 1000000;
+  preserve total: stock.available + reservation.held;
+  set stock.available = stock.available - units;
+  set reservation.held = reservation.held + units;
+}

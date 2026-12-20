@@ -1,0 +1,5 @@
+stream Escape[32] {
+  borrow transfer as view;
+  move transfer to worker;
+  finish worker;
+}

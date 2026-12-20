@@ -1,0 +1,132 @@
+module SelftestParserHelpers;
+import "compiler/ast.ral";
+import "compiler/parser.ral";
+import "compiler/selftestsupport.ral";
+import "stdlib/buffers.ral";
+
+pub fn parse(source: &Bytes) -> Ast.Program {
+    match Parser.parse(slice(source,0,length(source),length(source))) {
+        Result.Ok(program) => { return program; },
+        Result.Err(problem) => { return fail[Ast.Program](&problem); }
+    }
+}
+pub fn diagnostic_line(problem: &Bytes) -> Int {
+    if length(problem) < 7 || !Buffers.range_equal(problem,0,5,"line ",0,5) {
+        return fail[Int]("diagnostic has no source position");
+    }
+    let line: Int = 0;
+    for offset in 0..length(problem)-5 {
+        let digit: Int = get(problem,offset+5);
+        if digit == 58 && offset > 0 { return line; }
+        if digit < 48 || digit > 57 { return fail[Int]("invalid diagnostic source position"); }
+        line = line*10+digit-48;
+    }
+    return fail[Int]("unterminated diagnostic source position");
+}
+pub fn text(program: &Ast.Program, span: &Ast.Span, expected: &Bytes) -> Int {
+    let value: Bytes = Ast.text(program,span,span.length);
+    return SelftestSupport.expect(equal(&value,expected),"parsed identifier differs");
+}
+pub fn rejects(source: &Bytes) -> Int {
+    match Parser.parse(slice(source,0,length(source),length(source))) {
+        Result.Ok(_) => { return fail[Int]("invalid source was parsed"); },
+        Result.Err(problem) => { return 1; }
+    }
+}
+pub fn binary_left(program: &Ast.Program, id: Int, op: Int) -> Int {
+    match at(program.exprs,id).kind {
+        Ast.ExprKind.Binary(value) => {
+            SelftestSupport.expect(value.op == op,"binary operator differs");
+            return value.left.index;
+        },
+        Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+        Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}, Ast.ExprKind.Match(_) => {}
+    }
+    return fail[Int]("expected binary expression");
+}
+pub fn binary_right(program: &Ast.Program, id: Int, op: Int) -> Int {
+    match at(program.exprs,id).kind {
+        Ast.ExprKind.Binary(value) => {
+            SelftestSupport.expect(value.op == op,"binary operator differs");
+            return value.right.index;
+        },
+        Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+        Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}, Ast.ExprKind.Match(_) => {}
+    }
+    return fail[Int]("expected binary expression");
+}
+pub fn variable(program: &Ast.Program, id: Int, expected: &Bytes) -> Int {
+    match at(program.exprs,id).kind {
+        Ast.ExprKind.Variable(value) => { return text(program,&value.name,expected); },
+        Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Binary(_) => {},
+        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+        Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}, Ast.ExprKind.Match(_) => {}
+    }
+    return fail[Int]("expected variable expression");
+}
+pub fn integer(program: &Ast.Program, id: Int, expected: Int) -> Int {
+    match at(program.exprs,id).kind {
+        Ast.ExprKind.Integer(value) => { return SelftestSupport.expect(value == expected,"integer literal differs"); },
+        Ast.ExprKind.Variable(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Binary(_) => {},
+        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+        Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}, Ast.ExprKind.Match(_) => {}
+    }
+    return fail[Int]("expected integer expression");
+}
+pub fn body(expression: &Bytes) -> Ast.Program {
+    let source: Bytes = bytes(length(expression)+24);
+    Buffers.append(&mut source,"fn f() -> Bool { ");
+    Buffers.append(&mut source,expression);
+    Buffers.append(&mut source," }");
+    return parse(&source);
+}
+// Tags describe semantic AST variants, not source spelling.
+pub fn kind(program: &Ast.Program, id: Int) -> Int {
+    match at(program.exprs,id).kind {
+        Ast.ExprKind.Integer(_) => { return 1; }, Ast.ExprKind.Boolean(_) => { return 2; },
+        Ast.ExprKind.Variable(_) => { return 3; }, Ast.ExprKind.Construct(_) => { return 4; },
+        Ast.ExprKind.Negative(_) => { return 5; }, Ast.ExprKind.Not(_) => { return 6; },
+        Ast.ExprKind.Record(_) => { return 7; }, Ast.ExprKind.Member(_) => { return 8; },
+        Ast.ExprKind.Convert(_) => { return 9; }, Ast.ExprKind.Narrow(_) => { return 10; },
+        Ast.ExprKind.Decimal(_) => { return 11; }, Ast.ExprKind.BigInt(_) => { return 12; },
+        Ast.ExprKind.Rescale(_) => { return 13; }, Ast.ExprKind.Round(_) => { return 14; },
+        Ast.ExprKind.Multiply(_) => { return 15; }, Ast.ExprKind.Divide(_) => { return 16; },
+        Ast.ExprKind.Text(_) => { return 17; }, Ast.ExprKind.BytesLiteral(_) => { return 18; },
+        Ast.ExprKind.Collection(_) => { return 19; }, Ast.ExprKind.CollectionOp(_) => { return 20; },
+        Ast.ExprKind.Length(_) => { return 21; }, Ast.ExprKind.Binary(_) => { return 22; },
+        Ast.ExprKind.Call(_) => { return 23; }, Ast.ExprKind.If(_) => { return 24; },
+        Ast.ExprKind.Match(_) => { return 25; }
+    }
+}
+pub fn shape(program: &Ast.Program, index: Int) -> Int {
+    match at(program.types,index).shape {
+        Ast.TypeShape.Range(_) => { return 1; }, Ast.TypeShape.Decimal(_) => { return 2; },
+        Ast.TypeShape.BigInt(_) => { return 3; }, Ast.TypeShape.Text(_) => { return 4; },
+        Ast.TypeShape.Bytes(_) => { return 5; }, Ast.TypeShape.Secret(_) => { return 6; },
+        Ast.TypeShape.Enum(_) => { return 7; }, Ast.TypeShape.Option(_) => { return 8; },
+        Ast.TypeShape.Result(_) => { return 9; }, Ast.TypeShape.Record(_) => { return 10; },
+        Ast.TypeShape.Collection(_) => { return 11; }, Ast.TypeShape.Variant(_) => { return 12; }
+    }
+}

@@ -1,0 +1,234 @@
+module Wide;
+
+// Compiler-side signed-magnitude arithmetic. Each word is an unsigned 32-bit
+// quantity represented by Int; multiply-by-ten intermediates fit signed i64.
+// These are RAL algorithms, not a native bigint/compiler helper.
+pub record Magnitude {
+    negative: Bool;
+    words: Seq[Int];
+}
+
+pub fn parse_words(input: &Bytes, bits: Int) -> Result[Magnitude, Bytes] {
+    if bits < 1 || bits > 8192 {
+        return err[Magnitude, Bytes]("big integer bit width must be within 1..8192");
+    }
+    let size: Int = length(input);
+    if size == 0 {
+        return err[Magnitude, Bytes]("big integer literal requires signed decimal digits");
+    }
+    let start: Int = 0;
+    let minus: Bool = false;
+    if get(input, 0) == 45 {
+        start = 1;
+        minus = true;
+    }
+    let digits: Int = size - start;
+    if digits == 0 {
+        return err[Magnitude, Bytes]("big integer literal requires signed decimal digits");
+    }
+    if digits > bits * 4 + 1 {
+        return err[Magnitude, Bytes]("big integer literal exceeds declared native value budget");
+    }
+    let count: Int = (bits + 31) / 32;
+    let words: Seq[Int] = seq[Int](count);
+    for i in 0..count {
+        append_to[Int](&mut words, 0);
+    }
+    for offset in 0..digits {
+        let byte: Int = get(input, start + offset);
+        if byte < 48 || byte > 57 {
+            return err[Magnitude, Bytes]("big integer literal requires signed decimal digits");
+        }
+        let carry: Int = byte - 48;
+        for index in 0..count {
+            let next: Int = at(words, index) * 10 + carry;
+            set_at[Int](&mut words, index, next % 4294967296);
+            carry = next / 4294967296;
+        }
+        if carry != 0 {
+            return err[Magnitude, Bytes]("big integer literal exceeds declared bit width");
+        }
+    }
+    let top: Int = bits % 32;
+    if top != 0 {
+        let bound: Int = 1;
+        for shift in 0..top {
+            bound = bound * 2;
+        }
+        if at(words, count - 1) >= bound {
+            return err[Magnitude, Bytes]("big integer literal exceeds declared bit width");
+        }
+    }
+    let nonzero: Bool = false;
+    for index in 0..count {
+        if at(words, index) != 0 {
+            nonzero = true;
+        }
+    }
+    return ok[Magnitude, Bytes](Magnitude { negative: minus && nonzero, words: words });
+}
+
+// Exact decimal rendering of 2^bits-1 for SMT range obligations.
+pub fn maximum_decimal(bits: Int) -> Result[Bytes, Bytes] {
+    if bits < 1 || bits > 8192 {
+        return err[Bytes, Bytes]("big integer bit width must be within 1..8192");
+    }
+    // 30103/100000 is an upper bound on log10(2).
+    let capacity: Int = bits * 30103 / 100000 + 1;
+    // Base 10^9 limbs, multiplied in chunks of at most 29 bits.
+    // (10^9-1)*2^29 + carry < 10^9*2^29 < i64::MAX.
+    let digits: Seq[Int] = seq[Int]((capacity + 8) / 9);
+    append_to[Int](&mut digits, 1);
+    let remaining: Int = bits;
+    for chunk in 0..(bits + 28) / 29 {
+        let width: Int = 29;
+        if remaining < width { width = remaining; }
+        let factor: Int = 1;
+        for shift in 0..width { factor = factor * 2; }
+        let count: Int = length(digits);
+        let carry: Int = 0;
+        for index in 0..count {
+            let next: Int = at(digits, index) * factor + carry;
+            set_at[Int](&mut digits, index, next % 1000000000);
+            carry = next / 1000000000;
+        }
+        if carry != 0 { append_to[Int](&mut digits, carry); }
+        remaining = remaining - width;
+    }
+    let count: Int = length(digits);
+    for index in 0..count {
+        let digit: Int = at(digits, index);
+        if digit == 0 {
+            set_at[Int](&mut digits, index, 999999999);
+        } else {
+            set_at[Int](&mut digits, index, digit - 1);
+            break;
+        }
+    }
+    let output: Bytes = bytes(capacity);
+    for index in 0..count {
+        let digit: Int = at(digits, count - index - 1);
+        let divisor: Int = 100000000;
+        if index == 0 {
+            for place in 0..8 {
+                if digit >= divisor { break; }
+                divisor = divisor / 10;
+            }
+        }
+        for place in 0..9 {
+            push_to(&mut output, 48 + (digit / divisor) % 10);
+            if divisor == 1 { break; }
+            divisor = divisor / 10;
+        }
+    }
+    return ok[Bytes, Bytes](output);
+}
+
+// Return the first significant digit after validating the original parser's
+// nonnegative i128 integral domain. Source spans avoid allocating substrings.
+fn integral_start(input: &Bytes, start: Int, size: Int) -> Result[Int, Bytes] {
+    let input_size: Int = length(input);
+    if start < 0 || start > input_size {
+        return err[Int, Bytes]("invalid decimal integral span");
+    }
+    if size < 1 || size > input_size - start {
+        return err[Int, Bytes]("invalid decimal integral span");
+    }
+    let first: Int = start + size;
+    let significant: Bool = false;
+    for index in 0..size {
+        let digit: Int = get(input, start + index);
+        if digit < 48 || digit > 57 {
+            return err[Int, Bytes]("invalid decimal integral digits");
+        }
+        if !significant && digit != 48 {
+            first = start + index;
+            significant = true;
+        }
+    }
+    let count: Int = start + size - first;
+    if count > 39 {
+        return err[Int, Bytes]("decimal integral exceeds i128 range");
+    }
+    if count == 39 {
+        let maximum: Bytes = "170141183460469231731687303715884105727";
+        let relation: Int = 0;
+        for index in 0..39 {
+            let digit: Int = get(input, first + index);
+            let bound: Int = get(maximum, index);
+            if relation == 0 && digit > bound {
+                relation = 1;
+            }
+            if relation == 0 && digit < bound {
+                relation = -1;
+            }
+        }
+        if relation > 0 {
+            return err[Int, Bytes]("decimal integral exceeds i128 range");
+        }
+    }
+    return ok[Int, Bytes](first);
+}
+
+pub fn integral_fits_i128(input: &Bytes, start: Int, size: Int) -> Bool {
+    let result: Result[Int, Bytes] = integral_start(input, start, size);
+    match result {
+        Result.Ok(first) => { return true; },
+        Result.Err(message) => { return false; }
+    }
+}
+
+// Exact scale conversion, including the negative i64 boundary, without
+// constructing an i128 value or allocating a concatenated decimal string.
+pub fn decimal_raw(input: &Bytes, integral: Int, integral_size: Int,
+                   fractional: Int, fractional_size: Int,
+                   negative: Bool, scale: Int) -> Result[Int, Bytes] {
+    if scale < 0 || scale > 18 || fractional_size < 0 || fractional_size > scale {
+        return err[Int, Bytes]("decimal precision loss or invalid scale");
+    }
+    let input_size: Int = length(input);
+    if fractional < 0 || fractional > input_size {
+        return err[Int, Bytes]("invalid decimal fractional span");
+    }
+    if fractional_size > input_size - fractional {
+        return err[Int, Bytes]("invalid decimal fractional span");
+    }
+    let normalized: Result[Int, Bytes] = integral_start(input, integral, integral_size);
+    let first: Int = 0;
+    match normalized {
+        Result.Ok(value) => { first = value; },
+        Result.Err(message) => { return err[Int, Bytes](message); }
+    }
+    for index in 0..fractional_size {
+        let digit: Int = get(input, fractional + index);
+        if digit < 48 || digit > 57 {
+            return err[Int, Bytes]("invalid decimal fractional digits");
+        }
+    }
+    let whole: Int = integral + integral_size - first;
+    let count: Int = whole + scale;
+    let minimum: Int = -9223372036854775807;
+    if negative {
+        minimum = minimum - 1;
+    }
+    let value: Int = 0;
+    for index in 0..count {
+        let digit: Int = 0;
+        if index < whole {
+            digit = get(input, first + index) - 48;
+        } else {
+            let offset: Int = index - whole;
+            if offset < fractional_size {
+                digit = get(input, fractional + offset) - 48;
+            }
+        }
+        if value < (minimum + digit) / 10 {
+            return err[Int, Bytes]("decimal literal exceeds scaled i64 range");
+        }
+        value = value * 10 - digit;
+    }
+    if negative {
+        return ok[Int, Bytes](value);
+    }
+    return ok[Int, Bytes](-value);
+}

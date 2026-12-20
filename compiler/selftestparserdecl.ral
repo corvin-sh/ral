@@ -1,0 +1,133 @@
+module SelftestParserDecl;
+import "compiler/ast.ral";
+import "compiler/selftestsupport.ral";
+import "compiler/selftestparserhelpers.ral";
+
+fn keyed() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("type Amount = Int[0, 100]; table Counter { value: Amount; keyed transition apply(delta: Amount) { require fits: row.value + delta <= 100; set value = row.value + delta; } transition clear() { set value = 0; } }");
+    let checks: Int = SelftestSupport.expect(length(p.tables) == 1 && length(at(p.tables,0).transitions) == 2,"keyed and ordinary transitions not both retained");
+    checks = checks + SelftestSupport.expect(at(at(p.tables,0).transitions,0).keyed && !at(at(p.tables,0).transitions,1).keyed,"transition keyed modifiers differ");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,0).transitions,0).params,0).name,"delta");
+    checks = checks + SelftestSupport.expect(length(at(at(p.tables,0).transitions,0).requires) == 1,"keyed precondition missing");
+    SelftestParserHelpers.binary_left(&p,at(at(at(p.tables,0).transitions,0).requires,0).expr.index,5);
+    SelftestParserHelpers.binary_left(&p,at(at(at(p.tables,0).transitions,0).assignments,0).value.index,1);
+    checks = checks + 2;
+    checks = checks + SelftestParserHelpers.integer(&p,at(at(at(p.tables,0).transitions,1).assignments,0).value.index,0);
+    return SelftestSupport.record("parser::tests::keyed_and_ordinary_transitions_can_share_a_table",checks);
+}
+fn ownership() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("type Owner = Int[0, 10]; table Unowned { value: Bool; } table Inventory { value: Bool; transition toggle() { set value = !row.value; } owned by owner_id; owner_id: Owner; invariant valid_owner: row.owner_id >= 0; }");
+    let checks: Int = SelftestSupport.expect(length(p.tables) == 2,"optional ownership table missing");
+    match at(p.tables,0).owner {
+        Option.None => { checks = checks + SelftestSupport.expect(length(at(p.tables,0).fields) == 1,"unowned table fields differ"); },
+        Option.Some(_) => { return fail[Int]("unowned table became owned"); }
+    }
+    match at(p.tables,1).owner {
+        Option.Some(owner) => { checks = checks + SelftestParserHelpers.text(&p,&owner,"owner_id"); },
+        Option.None => { return fail[Int]("owned table lost owner"); }
+    }
+    checks = checks + SelftestSupport.expect(length(at(p.tables,1).fields) == 2,"owned table lost fields");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(p.tables,1).fields,0).name,"value");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(p.tables,1).fields,1).name,"owner_id");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,1).transitions,0).assignments,0).field,"value");
+    return SelftestSupport.record("parser::tests::ownership_declaration_is_optional_and_can_follow_other_table_items",checks);
+}
+fn combined() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("type N = Int[0, 100]; type Coin = Decimal[2, 0, 1000]; record Choice { amount: N; } variant Outcome { Good(Choice), Bad } fn id(x: N) -> N { ensure same: result == x; x } coordinator Lease { permit role 0; } table Account { version 1; owned by owner_id; tenant by tenant_id; permit read role 2 when tenant_id = 1; audit; observe; owner_id: N; tenant_id: N; value: N; unique (owner_id); index (value); fenced Lease transition change(delta: N) { set value = row.value + delta; } } table Work { x: N; held: Bool; transition apply(msg: N) { set x = msg; } } transaction transfer(a: Account, b: Account)(delta: N) { require available: a.value >= delta; preserve unchanged: a.owner_id + b.owner_id; set a.value = a.value - delta; set b.value = b.value + delta; } queue Mail { message: N; version 1; attempts 3; effect Work.apply; } job Timer { checkpoint: N; attempts 3; period_ms 100; effect Work.apply; } object_store Vault(1024, 2048) { permit read role 2; permit write role 2; } route Summary { method: GET; table: Account; version: 1; format: json; stream; } client Remote { host: private.test; port: 443; timeout: 200; tls: true; path: /count; method: POST; request { amount: N; } response { count: N; } permit role 2; } evolve Work { previous { x: N; held: Bool; } map x from x; map held from held; } retention Work { expires x; hold held; } collection Ordered: Seq[N, 4] = sort(asc); stream Upload[32] { borrow transfer as view; release view; move transfer to worker; finish worker; }");
+    let checks: Int = SelftestSupport.expect(length(p.tables) == 2 && length(p.types) == 4,"combined types/tables lost");
+    checks = checks + SelftestSupport.expect(at(p.tables,0).audit && at(p.tables,0).observe,"audit and observe declarations lost");
+    checks = checks + SelftestSupport.expect(length(at(p.tables,0).foreign_keys) == 0 && length(at(p.tables,0).uniques) == 1 && length(at(p.tables,0).policies) == 1,"table relational policies differ");
+    checks = checks + SelftestSupport.expect(length(p.transactions) == 1 && length(at(p.transactions,0).rows) == 2,"transaction participants differ");
+    checks = checks + SelftestSupport.expect(length(p.routes) == 1 && at(p.routes,0).version == 1,"route version differs");
+    checks = checks + SelftestParserHelpers.text(&p,&at(p.queues,0).effect,"apply");
+    match at(p.jobs,0).period_ms {
+        Option.Some(period) => { checks = checks + SelftestSupport.expect(period == 100,"job period differs"); },
+        Option.None => { return fail[Int]("job period missing"); }
+    }
+    checks = checks + SelftestSupport.expect(length(at(p.clients,0).allowed_roles) == 1 && at(at(p.clients,0).allowed_roles,0) == 2,"client role differs");
+    checks = checks + SelftestSupport.expect(at(p.stores,0).quota_bytes == 2048 && length(at(p.stores,0).read_roles) == 1 && at(at(p.stores,0).read_roles,0) == 2 && length(at(p.stores,0).write_roles) == 1 && at(at(p.stores,0).write_roles,0) == 2,"object store quota or permissions differ");
+    checks = checks + SelftestSupport.expect(length(at(p.evolutions,0).mappings) == 2 && length(p.retentions) == 1,"migration or retention lost");
+    checks = checks + SelftestSupport.expect(at(p.collections,0).op == 5 && length(at(p.streams,0).steps) == 4,"collection order or stream steps differ");
+    checks = checks + SelftestSupport.expect(SelftestParserHelpers.shape(&p,2) == 10 && SelftestParserHelpers.shape(&p,3) == 12,"record/variant shapes differ");
+    return SelftestSupport.record("parser::tests::combined_application_declarations_retain_every_resource",checks);
+}
+fn collections() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("type N = Int[-5, 5]; collection A: Seq[N, 4] = add(-2); collection B: Map[N, N, 3] = join; stream Bulk[4096];");
+    let checks: Int = SelftestSupport.expect(length(p.streams) == 1 && at(p.streams,0).capacity == 4096,"implicit stream capacity differs");
+    checks = checks + SelftestSupport.expect(length(at(p.streams,0).steps) == 2 && at(at(p.streams,0).steps,0).kind == 3 && at(at(p.streams,0).steps,1).kind == 4,"implicit stream move/finish differs");
+    let explicit: Ast.Program = SelftestParserHelpers.parse("stream Upload[32] { borrow transfer as view; release view; move transfer to worker; finish worker; }");
+    checks = checks + SelftestSupport.expect(length(at(explicit.streams,0).steps) == 4 && at(at(explicit.streams,0).steps,0).kind == 1 && at(at(explicit.streams,0).steps,1).kind == 2 && at(at(explicit.streams,0).steps,2).kind == 3 && at(at(explicit.streams,0).steps,3).kind == 4,"explicit stream step order differs");
+    checks = checks + SelftestSupport.expect(length(p.collections) == 2 && at(p.collections,0).capacity == 4 && at(p.collections,0).op == 1 && length(at(p.collections,0).args) == 1 && at(at(p.collections,0).args,0) == -2,"bounded add collection differs");
+    checks = checks + SelftestSupport.expect(at(p.collections,1).kind == 3 && at(p.collections,1).op == 8,"map join operation differs");
+    let expressions: Ast.Program = SelftestParserHelpers.parse("fn joined() -> Rows { join[Rows](left(), right()) } fn negative() -> N { -(1 + 2) } fn inverted() -> Bool { !true }");
+    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&expressions,at(expressions.functions,0).body.index) == 20,"join continuation lost its collection expression");
+    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&expressions,at(expressions.functions,1).body.index) == 5,"unary minus continuation changed");
+    checks = checks + SelftestSupport.expect(SelftestParserHelpers.kind(&expressions,at(expressions.functions,2).body.index) == 6,"logical not continuation changed");
+    checks = checks + SelftestParserHelpers.rejects("stream X[0];");
+    checks = checks + SelftestParserHelpers.rejects("stream X[65537];");
+    checks = checks + SelftestParserHelpers.rejects("collection X: Seq[N, 0] = add(1);");
+    checks = checks + SelftestParserHelpers.rejects("collection X: Map[N, N, 1] = sort(lateral);");
+    return SelftestSupport.record("parser::tests::parses_bounded_collection_and_stream_declarations",checks);
+}
+fn relational() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("type N = Int[0,100]; table Parent { version 3; code: N; unique (code); index (code, id); } table Child { version 3; parent: N; foreign (parent) references Parent (id); }");
+    let checks: Int = SelftestSupport.expect(length(p.tables) == 2,"relational table declarations missing");
+    match at(p.tables,0).version {
+        Option.Some(value) => { checks = checks + SelftestSupport.expect(value == 3,"table version differs"); },
+        Option.None => { return fail[Int]("table version missing"); }
+    }
+    checks = checks + SelftestSupport.expect(length(at(p.tables,0).uniques) == 1 && length(at(at(p.tables,0).uniques,0)) == 1 && length(at(p.tables,0).indexes) == 1 && length(at(at(p.tables,0).indexes,0)) == 2,"unique/index arity differs");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,0).uniques,0),0),"code");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,0).indexes,0),0),"code");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,0).indexes,0),1),"id");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(at(p.tables,1).foreign_keys,0).target_fields,0),"id");
+    checks = checks + SelftestParserHelpers.rejects("table T { version -1; }");
+    checks = checks + SelftestParserHelpers.rejects("table T { version 2147483648; }");
+    checks = checks + SelftestParserHelpers.rejects("table T { version 1; version 2; }");
+    checks = checks + SelftestParserHelpers.rejects("table T { unique (); }");
+    return SelftestSupport.record("parser::tests::relational_declarations_preserve_key_order_and_reject_malformed_versions",checks);
+}
+fn tenant() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("type Tenant = Int[0, 12]; table T { tenant by tenant_id; permit read role 2 when tenant_id = 5; permit write role 2; tenant_id: Tenant; }");
+    let checks: Int = SelftestSupport.expect(length(p.tables) == 1 && length(at(p.tables,0).policies) == 2,"tenant policies absent");
+    match at(p.tables,0).tenant {
+        Option.Some(value) => { checks = checks + SelftestParserHelpers.text(&p,&value,"tenant_id"); },
+        Option.None => { return fail[Int]("tenant identity missing"); }
+    }
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(p.tables,0).policies,0).action,"read");
+    checks = checks + SelftestSupport.expect(at(at(p.tables,0).policies,0).role == 2,"read policy role differs");
+    match at(at(p.tables,0).policies,0).attribute {
+        Option.Some(value) => {
+            checks = checks + SelftestParserHelpers.text(&p,&value.name,"tenant_id");
+            checks = checks + SelftestSupport.expect(value.value == 5,"tenant predicate value differs");
+        },
+        Option.None => { return fail[Int]("tenant predicate missing"); }
+    }
+    checks = checks + SelftestParserHelpers.rejects("table T { tenant by tenant_id; tenant by tenant_id; }");
+    checks = checks + SelftestParserHelpers.rejects("table T { tenant tenant_id; }");
+    checks = checks + SelftestParserHelpers.rejects("table T { permit read role; }");
+    checks = checks + SelftestParserHelpers.rejects("table T { permit execute role 2; }");
+    checks = checks + SelftestParserHelpers.rejects("table T { permit write role 2 when field == 5; }");
+    return SelftestSupport.record("parser::tests::tenant_and_role_policies_are_explicit_and_unambiguous",checks);
+}
+fn client() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("type N = Int[0, 10]; client Remote { host: unresolvable.invalid; port: 443; timeout: 50; tls: true; path: /v1/count; method: POST; request { count: N; } response { count: N; } permit role 3; }");
+    let checks: Int = SelftestSupport.expect(length(p.clients) == 1,"client declaration missing");
+    checks = checks + SelftestParserHelpers.text(&p,&at(p.clients,0).host,"unresolvable.invalid");
+    checks = checks + SelftestParserHelpers.text(&p,&at(p.clients,0).path,"/v1/count");
+    checks = checks + SelftestParserHelpers.text(&p,&at(at(p.clients,0).request,0).ty,"N");
+    checks = checks + SelftestSupport.expect(at(p.clients,0).timeout_ms == 50 && at(p.clients,0).port == 443 && at(p.clients,0).tls,"client transport limits differ");
+    checks = checks + SelftestSupport.expect(length(at(p.clients,0).allowed_roles) == 1 && at(at(p.clients,0).allowed_roles,0) == 3,"client role differs");
+    return SelftestSupport.record("parser::tests::closed_http_client_declaration_parses_with_bounded_typed_fields",checks);
+}
+fn audit() -> Int {
+    let p: Ast.Program = SelftestParserHelpers.parse("table Orders { audit; observe; active: Bool; } table Other { active: Bool; }");
+    let checks: Int = SelftestSupport.expect(length(p.tables) == 2 && at(p.tables,0).audit && at(p.tables,0).observe,"audit and observe declarations absent");
+    checks = checks + SelftestSupport.expect(!at(p.tables,1).audit && !at(p.tables,1).observe,"undeclared audit/observe invented");
+    checks = checks + SelftestParserHelpers.rejects("table Orders { audit; audit; }");
+    checks = checks + SelftestParserHelpers.rejects("table Orders { observe; observe; }");
+    return SelftestSupport.record("parser::tests::table_audit_and_events_are_explicit_and_unique",checks);
+}
+pub fn run() -> Int {
+    return keyed() + ownership() + combined() + collections() + relational() + tenant() + client() + audit();
+}

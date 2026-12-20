@@ -1,0 +1,4 @@
+type Item = Int[0, 5];
+type Values = Seq[Item, 2];
+fn Unsafe(xs: Values, x: Item) -> Values { add(xs, x) }
+fn AppearsSafe() -> Values { Unsafe(items[Values](1), 2) }

@@ -1,0 +1,21 @@
+// A declared, tenant/subject/history-scoped etcd v3 coordinator guards this
+// SQLite row. Its read-before-commit check does NOT exclude paused holders
+// whose lease expires before SQLite commit (see the coordinator-fencing counterexample in VERIFICATION.md).
+coordinator InventoryLeader { permit role 0; permit role 4; }
+type Owner = Int[1, 1000000];
+type Quantity = Int[0, 1000000];
+table Inventory {
+  owner_id: Owner;
+  tenant_id: Owner;
+  stock: Quantity;
+  reserved: Quantity;
+  owned by owner_id;
+  tenant by tenant_id;
+  invariant conservation: row.stock + row.reserved == 10;
+  fenced InventoryLeader keyed transition reserve(q: Quantity) {
+    require positive: q > 0;
+    require enough: row.stock >= q;
+    set stock = row.stock - q;
+    set reserved = row.reserved + q;
+  }
+}

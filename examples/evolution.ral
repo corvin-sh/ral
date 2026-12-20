@@ -1,0 +1,36 @@
+// Deploy only after explicit `migrate`; no automatic schema upgrade on init/serve.
+type Units = Int[0, 1000000];
+type SubjectId = Int[0, 1000000];
+type UnixSecond = Int[0, 4102444800];
+enum LegacyStatus { Active, Archived }
+// Deliberately reversed ordinals: conversion names old and new cases.
+enum Status { Archived, Active }
+table Records {
+  owner_id: SubjectId;
+  units: Units;
+  expires_at: UnixSecond;
+  legal_hold: Bool;
+  status: Status;
+  owned by owner_id;
+  keyed transition take(q: Units) {
+    require active: row.status == Status.Active;
+    require enough: row.units >= q;
+    set units = row.units - q;
+  }
+}
+evolve Records {
+  previous {
+    owner_id: SubjectId;
+    units: Units;
+    expires_absolute: UnixSecond;
+    hold_flag: Bool;
+    status: LegacyStatus;
+    owned by owner_id;
+  }
+  map owner_id from owner_id;
+  map units from units;
+  map expires_at from expires_absolute;
+  map legal_hold from hold_flag;
+  convert status from status { Active => Active, Archived => Archived };
+}
+retention Records { expires expires_at; hold legal_hold; }

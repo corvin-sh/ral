@@ -1,0 +1,5 @@
+type Item = Int[0, 4];
+type Count = Int[0, 2];
+type Values = Seq[Item, 3];
+type Groups = Map[Item, Count, 3];
+fn Unsafe(xs: Values) -> Groups { group[Groups](xs) }

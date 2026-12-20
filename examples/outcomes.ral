@@ -1,0 +1,44 @@
+// Pure typed outcomes: a rejected reservation preserves stock and records false.
+// HTTP and stored fields remain scalar; the Option/Result values stay in computation.
+type Units = Int[0, 1000];
+enum Failure { Empty, Insufficient }
+type Requested = Option[Units];
+type ReservationResult = Result[Units, Failure];
+
+fn request(q: Units) -> Requested {
+    if q > 0 { Requested.Some(q) } else { Requested.None }
+}
+
+fn reserve(stock: Units, requested: Requested) -> ReservationResult {
+    match requested {
+        Requested.None => ReservationResult.Err(Failure.Empty),
+        Requested.Some(q) => if q <= stock {
+            ReservationResult.Ok(stock - q)
+        } else {
+            ReservationResult.Err(Failure.Insufficient)
+        }
+    }
+}
+
+fn remaining(result: ReservationResult, previous: Units) -> Units {
+    match result {
+        ReservationResult.Ok(stock) => stock,
+        ReservationResult.Err(reason) => previous
+    }
+}
+
+fn accepted(result: ReservationResult) -> Bool {
+    match result {
+        ReservationResult.Ok(stock) => true,
+        ReservationResult.Err(reason) => false
+    }
+}
+
+table Reservation {
+    stock: Units;
+    accepted: Bool;
+    keyed transition attempt(q: Units) {
+        set stock = remaining(reserve(row.stock, request(q)), row.stock);
+        set accepted = accepted(reserve(row.stock, request(q)));
+    }
+}

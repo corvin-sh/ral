@@ -1,0 +1,56 @@
+// Relational catalog: run APP init DB, then APP call DB /batch JSON and /query JSON.
+// A reservation references an existing product; code and product_id are unique.
+type Stock = Int[0, 100];
+type ProductId = Int[0, 9223372036854775807];
+type Revision = Int[0, 1000];
+enum ProductCode { Blue, Green, Red }
+
+table Products {
+    version 3;
+    code: ProductCode;
+    stock: Stock;
+    revision: Revision;
+    unique (code);
+    index (stock);
+    keyed transition reserve(q: Stock) {
+        require positive: q > 0;
+        require revision_room: row.revision < 1000;
+        require enough: row.stock >= q;
+        set stock = row.stock - q;
+        set revision = row.revision + 1;
+    }
+}
+
+table Reservations {
+    version 3;
+    product_id: ProductId;
+    units: Stock;
+    unique (product_id);
+    foreign (product_id) references Products (id);
+    index (units);
+}
+
+query reservation_page on Reservations {
+    join Products;
+    project (a.id, a.units, b.code);
+    order (a.id);
+    limit 1;
+    cardinality many;
+    aggregate count;
+}
+
+query product_by_code on Products {
+    filter code;
+    project (id, code, stock);
+    order (id);
+    limit 1;
+    cardinality optional;
+}
+
+query existing_product on Products {
+    filter code;
+    project (id, code);
+    order (id);
+    limit 1;
+    cardinality one;
+}

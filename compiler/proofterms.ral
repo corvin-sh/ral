@@ -1,0 +1,264 @@
+module ProofTerms;
+import "compiler/coreast.ral";
+import "compiler/coreparser.ral";
+import "compiler/corelex.ral";
+import "compiler/paths.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+record Pair { slope: Int; intercept: Int; }
+record Visit { index: Int; emit_op: Bool; }
+
+fn named(unit: &CoreAst.Module, span: &CoreAst.Span, spelling: &Bytes) -> Bool {
+    return Buffers.range_equal(&unit.source,span.start,span.length,spelling,0,length(spelling));
+}
+fn parameter_pair(unit: &CoreAst.Module) -> Result[CoreAst.ExprId,Bytes] {
+    if !named(unit,&unit.name,&"Simple") || length(unit.imports) != 0 ||
+        length(unit.functions) != 1 || length(unit.records) != 0 || length(unit.variants) != 0 {
+        return err[CoreAst.ExprId,Bytes]("unsupported module");
+    } else { }
+    if !at(unit.functions,0).public || !named(unit,&at(unit.functions,0).name,&"run") ||
+        length(at(unit.functions,0).parameters) != 1 ||
+        !named(unit,&at(at(unit.functions,0).parameters,0).name,&"x") ||
+        at(at(unit.functions,0).parameters,0).mode != 0 ||
+        length(unit.blocks) != 2 || at(unit.functions,0).body.index != 1 ||
+        length(at(unit.blocks,1).statements) != 1 || length(unit.statements) != 1 {
+        return err[CoreAst.ExprId,Bytes]("unsupported function");
+    } else { }
+    match at(unit.types,at(at(unit.functions,0).parameters,0).ty.index).kind {
+        CoreAst.TypeKind.Integer => {},
+        CoreAst.TypeKind.Boolean => { return err[CoreAst.ExprId,Bytes]("parameter is not Int"); },
+        CoreAst.TypeKind.ByteString => { return err[CoreAst.ExprId,Bytes]("parameter is not Int"); },
+        CoreAst.TypeKind.ProcessValue => { return err[CoreAst.ExprId,Bytes]("parameter is not Int"); },
+        CoreAst.TypeKind.Sequence(_) => { return err[CoreAst.ExprId,Bytes]("parameter is not Int"); },
+        CoreAst.TypeKind.Optional(_) => { return err[CoreAst.ExprId,Bytes]("parameter is not Int"); },
+        CoreAst.TypeKind.Outcome(_) => { return err[CoreAst.ExprId,Bytes]("parameter is not Int"); },
+        CoreAst.TypeKind.Named(_) => { return err[CoreAst.ExprId,Bytes]("parameter is not Int"); }
+    }
+    match at(unit.types,at(unit.functions,0).result.index).kind {
+        CoreAst.TypeKind.Integer => {},
+        CoreAst.TypeKind.Boolean => { return err[CoreAst.ExprId,Bytes]("result is not Int"); },
+        CoreAst.TypeKind.ByteString => { return err[CoreAst.ExprId,Bytes]("result is not Int"); },
+        CoreAst.TypeKind.ProcessValue => { return err[CoreAst.ExprId,Bytes]("result is not Int"); },
+        CoreAst.TypeKind.Sequence(_) => { return err[CoreAst.ExprId,Bytes]("result is not Int"); },
+        CoreAst.TypeKind.Optional(_) => { return err[CoreAst.ExprId,Bytes]("result is not Int"); },
+        CoreAst.TypeKind.Outcome(_) => { return err[CoreAst.ExprId,Bytes]("result is not Int"); },
+        CoreAst.TypeKind.Named(_) => { return err[CoreAst.ExprId,Bytes]("result is not Int"); }
+    }
+    match at(unit.statements,0).kind {
+        CoreAst.StmtKind.Return(value) => {
+            return ok[CoreAst.ExprId,Bytes](CoreAst.ExprId {index:value.index});
+        },
+        CoreAst.StmtKind.Let(_) => {}, CoreAst.StmtKind.Assign(_) => {},
+        CoreAst.StmtKind.AssignField(_) => {}, CoreAst.StmtKind.Evaluate(_) => {},
+        CoreAst.StmtKind.Conditional(_) => {}, CoreAst.StmtKind.Iterate(_) => {},
+        CoreAst.StmtKind.BoundedLoop(_) => {}, CoreAst.StmtKind.Break => {},
+        CoreAst.StmtKind.Continue => {}, CoreAst.StmtKind.Match(_) => {}
+    }
+    return err[CoreAst.ExprId,Bytes]("return required");
+}
+fn affine(unit: &CoreAst.Module, width: Int) -> Result[Seq[Pair],Bytes] {
+    let limit: Int = 2147483647;
+    let pairs: Seq[Pair] = seq[Pair](length(unit.expressions));
+    append_to[Pair](&mut pairs,Pair {slope:0,intercept:0}); // Parser's sentinel expression is not source.
+    for offset in 0..length(unit.expressions) - 1 {
+        let i: Int = offset + 1;
+        let slope: Int = 0;
+        let intercept: Int = 0;
+        match at(unit.expressions,i).kind {
+            CoreAst.ExprKind.Integer(n) => {
+                if n < 0 || n > limit { return err[Seq[Pair],Bytes]("constant overflow"); } else { }
+                intercept = n;
+            },
+            CoreAst.ExprKind.Variable(span) => {
+                if !named(unit,&span,&"x") { return err[Seq[Pair],Bytes]("unknown variable"); } else { }
+                slope = 1;
+            },
+            CoreAst.ExprKind.Binary(node) => {
+                if node.left.index < 0 || node.left.index >= i ||
+                    node.right.index < 0 || node.right.index >= i {
+                    return err[Seq[Pair],Bytes]("invalid expression ordering");
+                } else { }
+                let a: Pair = Pair {
+                    slope:at(pairs,node.left.index).slope,
+                    intercept:at(pairs,node.left.index).intercept
+                };
+                let b: Pair = Pair {
+                    slope:at(pairs,node.right.index).slope,
+                    intercept:at(pairs,node.right.index).intercept
+                };
+                if named(unit,&node.op,&"+") {
+                    if a.slope > limit - b.slope || a.intercept > limit - b.intercept {
+                        return err[Seq[Pair],Bytes]("affine sum overflow");
+                    } else { }
+                    slope = a.slope + b.slope;
+                    intercept = a.intercept + b.intercept;
+                } else if named(unit,&node.op,&"*") {
+                    if a.slope != 0 && b.slope != 0 {
+                        return err[Seq[Pair],Bytes]("nonlinear expression");
+                    } else { }
+                    if a.slope != 0 {
+                        if b.intercept != 0 && (a.slope > limit / b.intercept ||
+                            a.intercept > limit / b.intercept) {
+                            return err[Seq[Pair],Bytes]("affine product overflow");
+                        } else { }
+                        slope = a.slope * b.intercept;
+                        intercept = a.intercept * b.intercept;
+                    } else {
+                        if a.intercept != 0 && (b.slope > limit / a.intercept ||
+                            b.intercept > limit / a.intercept) {
+                            return err[Seq[Pair],Bytes]("affine product overflow");
+                        } else { }
+                        slope = a.intercept * b.slope;
+                        intercept = a.intercept * b.intercept;
+                    }
+                } else { return err[Seq[Pair],Bytes]("unsupported operator"); }
+            },
+            CoreAst.ExprKind.Boolean(_) => { return err[Seq[Pair],Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Text(_) => { return err[Seq[Pair],Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Borrow(_) => { return err[Seq[Pair],Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Field(_) => { return err[Seq[Pair],Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Record(_) => { return err[Seq[Pair],Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Call(_) => { return err[Seq[Pair],Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Case(_) => { return err[Seq[Pair],Bytes]("unsupported expression"); },
+            CoreAst.ExprKind.Unary(_) => { return err[Seq[Pair],Bytes]("unsupported expression"); }
+        }
+        if width > 1 && slope > (9223372036854775807 - intercept) / (width - 1) {
+            return err[Seq[Pair],Bytes]("endpoint overflow");
+        } else { }
+        append_to[Pair](&mut pairs,Pair {slope:slope,intercept:intercept});
+    }
+    return ok[Seq[Pair],Bytes](pairs);
+}
+fn token(out: &mut Bytes, word: &Bytes) -> Int {
+    if length(out) > 0 { push_to(out,32); } else { }
+    Buffers.append(out,word);
+    return length(out);
+}
+fn witness(unit: &CoreAst.Module, root: CoreAst.ExprId, width: Int,
+    slope: Int, intercept: Int) -> Result[Bytes,Bytes] {
+    if root.index <= 0 || root.index >= length(unit.expressions) {
+        return err[Bytes,Bytes]("invalid return expression");
+    } else { }
+    let out: Bytes = bytes(length(unit.source) * 2 + 128);
+    let stack: Seq[Visit] = seq[Visit](length(unit.expressions) * 3);
+    append_to[Visit](&mut stack,Visit {index:root.index,emit_op:false});
+    let visited: Int = 0;
+    loop length(unit.expressions) * 3 {
+        if length(stack) == 0 { break; } else { }
+        let item: Visit = pop[Visit](&mut stack);
+        if item.emit_op {
+            match at(unit.expressions,item.index).kind {
+                CoreAst.ExprKind.Binary(node) => {
+                    if named(unit,&node.op,&"+") { token(&mut out,&"+"); }
+                    else { token(&mut out,&"*"); }
+                },
+                CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {},
+                CoreAst.ExprKind.Text(_) => {}, CoreAst.ExprKind.Variable(_) => {},
+                CoreAst.ExprKind.Borrow(_) => {}, CoreAst.ExprKind.Field(_) => {},
+                CoreAst.ExprKind.Record(_) => {}, CoreAst.ExprKind.Call(_) => {},
+                CoreAst.ExprKind.Case(_) => {}, CoreAst.ExprKind.Unary(_) => {}
+            }
+        } else {
+            visited = visited + 1;
+            match at(unit.expressions,item.index).kind {
+                CoreAst.ExprKind.Integer(n) => {
+                    let digits: Bytes = Numbers.format_i64(n,24);
+                    token(&mut out,&digits);
+                },
+                CoreAst.ExprKind.Variable(_) => { token(&mut out,&"x"); },
+                CoreAst.ExprKind.Binary(node) => {
+                    append_to[Visit](&mut stack,Visit {index:item.index,emit_op:true});
+                    append_to[Visit](&mut stack,Visit {index:node.right.index,emit_op:false});
+                    append_to[Visit](&mut stack,Visit {index:node.left.index,emit_op:false});
+                },
+                CoreAst.ExprKind.Boolean(_) => {}, CoreAst.ExprKind.Text(_) => {},
+                CoreAst.ExprKind.Borrow(_) => {}, CoreAst.ExprKind.Field(_) => {},
+                CoreAst.ExprKind.Record(_) => {}, CoreAst.ExprKind.Call(_) => {},
+                CoreAst.ExprKind.Case(_) => {}, CoreAst.ExprKind.Unary(_) => {}
+            }
+        }
+    }
+    if visited != length(unit.expressions) - 1 { return err[Bytes,Bytes]("unused expression"); } else { }
+    let width_digits: Bytes = Numbers.format_i64(width,24);
+    let slope_digits: Bytes = Numbers.format_i64(slope,24);
+    let intercept_digits: Bytes = Numbers.format_i64(intercept,24);
+    token(&mut out,&width_digits);
+    token(&mut out,&slope_digits);
+    token(&mut out,&intercept_digits);
+    token(&mut out,&"refl");
+    token(&mut out,&"K4.sound");
+    push_to(&mut out,10);
+    return ok[Bytes,Bytes](out);
+}
+fn bounded_arg(index: Int, minimum: Int) -> Result[Int,Bytes] {
+    let text: Bytes = arg(index,24);
+    if length(text) == 0 { return err[Int,Bytes]("empty argument"); } else { }
+    for i in 0..length(text) {
+        if get(text,i) < 48 || get(text,i) > 57 { return err[Int,Bytes]("invalid argument"); } else { }
+    }
+    match Numbers.parse_i64(&text) {
+        Result.Err(reason) => { return err[Int,Bytes](reason); },
+        Result.Ok(value) => {
+            if value < minimum || value > 2147483647 {
+                return err[Int,Bytes]("argument outside supported range");
+            } else { }
+            return ok[Int,Bytes](value);
+        }
+    }
+}
+fn emit(source: Bytes, width: Int, expected_a: Int, expected_b: Int) -> Int {
+    match CoreParser.parse(source) {
+        Result.Err(_) => { return 2; },
+        Result.Ok(unit) => {
+            match parameter_pair(&unit) {
+                Result.Err(_) => { return 2; },
+                Result.Ok(root) => {
+                    match affine(&unit,width) {
+                        Result.Err(_) => { return 2; },
+                        Result.Ok(pairs) => {
+                            match witness(&unit,CoreAst.ExprId {index:root.index},width,
+                                at(pairs,root.index).slope,at(pairs,root.index).intercept) {
+                                Result.Err(_) => { return 2; },
+                                Result.Ok(output) => {
+                                    write(&output);
+                                    if at(pairs,root.index).slope == expected_a &&
+                                        at(pairs,root.index).intercept == expected_b {
+                                        return 0;
+                                    } else { return 1; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+pub fn main() -> Int {
+    if arg_count() != 5 { return 2; } else { }
+    let file: Bytes = arg(1,4096);
+    match bounded_arg(2,1) {
+        Result.Err(_) => { return 2; },
+        Result.Ok(width) => {
+            match bounded_arg(3,0) {
+                Result.Err(_) => { return 2; },
+                Result.Ok(expected_a) => {
+                    match bounded_arg(4,0) {
+                        Result.Err(_) => { return 2; },
+                        Result.Ok(expected_b) => {
+                            let source_root: Bytes = host_source_root();
+                            match Paths.relative(&file,&source_root) {
+                                Result.Err(_) => { return 2; },
+                                Result.Ok(relative) => {
+                                    let source: Bytes = host_read(&relative,1048576);
+                                    return emit(source,width,expected_a,expected_b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

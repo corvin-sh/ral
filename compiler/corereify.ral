@@ -1,0 +1,360 @@
+module CoreReify;
+import "compiler/coreast.ral";
+import "stdlib/buffers.ral";
+import "stdlib/encoding.ral";
+import "stdlib/symbols.ral";
+
+// Only fixed Lean syntax and decimal numbers reach the output. Source bytes
+// are bound by the materializer; other byte strings use numeric packed arrays.
+// Buffer exhaustion and the existing charged-step limit fail operationally.
+fn put(out: &mut Bytes, text: &Bytes) -> Int {
+    return Buffers.append(&mut out,text);
+}
+// Bound both literal width and compiled construction bodies. Pure source-data
+// helpers preserve order while preventing whole-module array inlining.
+// Separate top-level entries to avoid token-dense megabyte lines. Nested
+// records stay on one line so Lean's field indentation remains consistent.
+fn array_open(out: &mut Bytes, count: Int) -> Int {
+    let remaining: Int = count;
+    loop 11 {
+        if remaining <= 64 { break; } else {}
+        put(&mut out,"(Ral.Production.Core.flattenSourceArrays (Ral.Production.Core.sourceArray (fun _ => #[");
+        remaining = (remaining - 1) / 64 + 1;
+    }
+    return put(&mut out,"(Ral.Production.Core.sourceArray (fun _ => #[");
+}
+fn array_close(out: &mut Bytes, count: Int) -> Int {
+    put(&mut out,"]))");
+    let remaining: Int = count;
+    loop 11 {
+        if remaining <= 64 { break; } else {}
+        put(&mut out,"])))");
+        remaining = (remaining - 1) / 64 + 1;
+    }
+    return length(out);
+}
+fn separator(out: &mut Bytes, index: Int) -> Int {
+    if index == 0 { return length(out); } else {}
+    let remaining: Int = index;
+    let levels: Int = 0;
+    loop 11 {
+        if remaining % 64 != 0 { break; } else {}
+        levels = levels + 1;
+        remaining = remaining / 64;
+    }
+    if levels == 0 { return put(&mut out,","); } else {}
+    put(&mut out,"]))");
+    for i in 0..(levels - 1) { put(&mut out,"])))"); }
+    put(&mut out,",");
+    for i in 0..(levels - 1) { put(&mut out,"(Ral.Production.Core.flattenSourceArrays (Ral.Production.Core.sourceArray (fun _ => #["); }
+    return put(&mut out,"(Ral.Production.Core.sourceArray (fun _ => #[");
+}
+fn module_separator(out: &mut Bytes, index: Int) -> Int {
+    separator(&mut out,index);
+    if index > 0 { put(&mut out,"\n    "); } else {}
+    return length(out);
+}
+// Numbers.format_i64's negative-magnitude algorithm, written directly into
+// the final buffer to avoid allocating a temporary byte string per integer.
+fn number(out: &mut Bytes, value: Int) -> Int {
+    let negative: Bool = value < 0;
+    let remaining: Int = value;
+    if !negative { remaining = 0 - value; } else {}
+    let divisor: Int = 1;
+    for position in 0..18 {
+        if remaining / divisor > -10 { break; } else {}
+        divisor = divisor * 10;
+    }
+    if negative { put(&mut out,"(-"); } else {}
+    loop 19 {
+        let digit: Int = 0 - (remaining / divisor);
+        push_to(&mut out,48 + digit);
+        remaining = remaining % divisor;
+        if divisor == 1 { break; } else {}
+        divisor = divisor / 10;
+    }
+    if negative { put(&mut out,")"); } else {}
+    return length(out);
+}
+fn boolean(out: &mut Bytes, value: Bool) -> Int {
+    if value { return put(&mut out,"true"); } else { return put(&mut out,"false"); }
+}
+fn byte_list(out: &mut Bytes, value: &Bytes) -> Int {
+    put(&mut out,"(ByteArray.mk "); array_open(&mut out,length(value));
+    for i in 0..length(value) {
+        separator(&mut out,i);
+        let digit: Int = get(value,i);
+        if digit >= 100 { push_to(&mut out,48 + digit / 100); } else {}
+        if digit >= 10 { push_to(&mut out,48 + (digit / 10) % 10); } else {}
+        push_to(&mut out,48 + digit % 10);
+    }
+    array_close(&mut out,length(value));
+    return put(&mut out,")");
+}
+fn integer_list(out: &mut Bytes, value: &Seq[Int]) -> Int {
+    array_open(&mut out,length(value));
+    for i in 0..length(value) { separator(&mut out,i); number(&mut out,at(value,i)); }
+    return array_close(&mut out,length(value));
+}
+fn span(out: &mut Bytes, value: &CoreAst.Span) -> Int {
+    put(&mut out,"{start := "); number(&mut out,value.start);
+    put(&mut out,", length := "); number(&mut out,value.length);
+    put(&mut out,", line := "); number(&mut out,value.line);
+    return put(&mut out,"}");
+}
+fn name(out: &mut Bytes, value: &CoreAst.Name) -> Int {
+    put(&mut out,"{parts := "); array_open(&mut out,length(&value.parts));
+    for i in 0..length(&value.parts) { separator(&mut out,i); span(&mut out,&at(&value.parts,i)); }
+    array_close(&mut out,length(&value.parts)); return put(&mut out,"}");
+}
+// Each surrounding Lean field/constructor supplies the distinct ID type.
+fn id(out: &mut Bytes, index: Int) -> Int {
+    put(&mut out,"{index := "); number(&mut out,index); return put(&mut out,"}");
+}
+fn type_option(out: &mut Bytes, value: &Option[CoreAst.TypeId]) -> Int {
+    match value {
+        Option.None => { put(&mut out,"none"); },
+        Option.Some(item) => { put(&mut out,"(some "); id(&mut out,item.index); put(&mut out,")"); }
+    }
+    return length(out);
+}
+fn expr_option(out: &mut Bytes, value: &Option[CoreAst.ExprId]) -> Int {
+    match value {
+        Option.None => { put(&mut out,"none"); },
+        Option.Some(item) => { put(&mut out,"(some "); id(&mut out,item.index); put(&mut out,")"); }
+    }
+    return length(out);
+}
+fn span_option(out: &mut Bytes, value: &Option[CoreAst.Span]) -> Int {
+    match value {
+        Option.None => { put(&mut out,"none"); },
+        Option.Some(item) => { put(&mut out,"(some "); span(&mut out,item); put(&mut out,")"); }
+    }
+    return length(out);
+}
+fn type_kind(out: &mut Bytes, value: &CoreAst.TypeKind) -> Int {
+    put(&mut out,"(Ral.Production.Core.TypeKind.");
+    match value {
+        CoreAst.TypeKind.Integer => { put(&mut out,"integer"); },
+        CoreAst.TypeKind.Boolean => { put(&mut out,"boolean"); },
+        CoreAst.TypeKind.ByteString => { put(&mut out,"byteString"); },
+        CoreAst.TypeKind.ProcessValue => { put(&mut out,"processValue"); },
+        CoreAst.TypeKind.Sequence(item) => { put(&mut out,"sequence "); id(&mut out,item.index); },
+        CoreAst.TypeKind.Optional(item) => { put(&mut out,"optional "); id(&mut out,item.index); },
+        CoreAst.TypeKind.Outcome(item) => {
+            put(&mut out,"outcome {first := "); id(&mut out,item.first.index);
+            put(&mut out,", second := "); id(&mut out,item.second.index); put(&mut out,"}");
+        },
+        CoreAst.TypeKind.Named(item) => { put(&mut out,"named "); name(&mut out,item); }
+    }
+    return put(&mut out,")");
+}
+fn type_node(out: &mut Bytes, value: &CoreAst.Type) -> Int {
+    put(&mut out,"{kind := "); type_kind(&mut out,&value.kind);
+    put(&mut out,", line := "); number(&mut out,value.line); return put(&mut out,"}");
+}
+fn borrow_value(out: &mut Bytes, value: &CoreAst.BorrowValue) -> Int {
+    put(&mut out,"{mutable := "); boolean(&mut out,value.mutable);
+    put(&mut out,", value := "); id(&mut out,value.value.index); return put(&mut out,"}");
+}
+fn field_value(out: &mut Bytes, value: &CoreAst.FieldValue) -> Int {
+    put(&mut out,"{value := "); id(&mut out,value.value.index);
+    put(&mut out,", field := "); span(&mut out,&value.field); return put(&mut out,"}");
+}
+fn named_value(out: &mut Bytes, value: &CoreAst.NamedValue) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", value := "); id(&mut out,value.value.index); return put(&mut out,"}");
+}
+fn record_value(out: &mut Bytes, value: &CoreAst.RecordValue) -> Int {
+    put(&mut out,"{name := "); name(&mut out,&value.name); put(&mut out,", fields := ");
+    array_open(&mut out,length(&value.fields));
+    for i in 0..length(&value.fields) { separator(&mut out,i); named_value(&mut out,&at(&value.fields,i)); }
+    array_close(&mut out,length(&value.fields)); return put(&mut out,"}");
+}
+fn call_value(out: &mut Bytes, value: &CoreAst.CallValue) -> Int {
+    put(&mut out,"{name := "); name(&mut out,&value.name); put(&mut out,", generics := ");
+    array_open(&mut out,length(&value.generics));
+    for i in 0..length(&value.generics) { separator(&mut out,i); id(&mut out,at(&value.generics,i).index); }
+    array_close(&mut out,length(&value.generics)); put(&mut out,", arguments := ");
+    array_open(&mut out,length(&value.arguments));
+    for i in 0..length(&value.arguments) { separator(&mut out,i); id(&mut out,at(&value.arguments,i).index); }
+    array_close(&mut out,length(&value.arguments)); return put(&mut out,"}");
+}
+fn case_value(out: &mut Bytes, value: &CoreAst.CaseValue) -> Int {
+    put(&mut out,"{name := "); name(&mut out,&value.name);
+    put(&mut out,", member := "); span(&mut out,&value.member);
+    put(&mut out,", payload := "); expr_option(&mut out,&value.payload); return put(&mut out,"}");
+}
+fn unary_value(out: &mut Bytes, value: &CoreAst.UnaryValue) -> Int {
+    put(&mut out,"{op := "); span(&mut out,&value.op);
+    put(&mut out,", value := "); id(&mut out,value.value.index); return put(&mut out,"}");
+}
+fn binary_value(out: &mut Bytes, value: &CoreAst.BinaryValue) -> Int {
+    put(&mut out,"{op := "); span(&mut out,&value.op);
+    put(&mut out,", left := "); id(&mut out,value.left.index);
+    put(&mut out,", right := "); id(&mut out,value.right.index); return put(&mut out,"}");
+}
+fn expr_kind(out: &mut Bytes, value: &CoreAst.ExprKind) -> Int {
+    put(&mut out,"(Ral.Production.Core.ExprKind.");
+    match value {
+        CoreAst.ExprKind.Integer(item) => { put(&mut out,"integer "); number(&mut out,item); },
+        CoreAst.ExprKind.Boolean(item) => { put(&mut out,"boolean "); boolean(&mut out,item); },
+        CoreAst.ExprKind.Text(item) => { put(&mut out,"text "); byte_list(&mut out,item); },
+        CoreAst.ExprKind.Variable(item) => { put(&mut out,"variable "); span(&mut out,item); },
+        CoreAst.ExprKind.Borrow(item) => { put(&mut out,"borrow "); borrow_value(&mut out,item); },
+        CoreAst.ExprKind.Field(item) => { put(&mut out,"field "); field_value(&mut out,item); },
+        CoreAst.ExprKind.Record(item) => { put(&mut out,"record "); record_value(&mut out,item); },
+        CoreAst.ExprKind.Call(item) => { put(&mut out,"call "); call_value(&mut out,item); },
+        CoreAst.ExprKind.Case(item) => { put(&mut out,"caseValue "); case_value(&mut out,item); },
+        CoreAst.ExprKind.Unary(item) => { put(&mut out,"unary "); unary_value(&mut out,item); },
+        CoreAst.ExprKind.Binary(item) => { put(&mut out,"binary "); binary_value(&mut out,item); }
+    }
+    return put(&mut out,")");
+}
+fn expression(out: &mut Bytes, value: &CoreAst.Expr) -> Int {
+    put(&mut out,"{kind := "); expr_kind(&mut out,&value.kind);
+    put(&mut out,", line := "); number(&mut out,value.line); return put(&mut out,"}");
+}
+fn let_value(out: &mut Bytes, value: &CoreAst.LetValue) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", ty := "); id(&mut out,value.ty.index);
+    put(&mut out,", value := "); id(&mut out,value.value.index); return put(&mut out,"}");
+}
+fn assignment(out: &mut Bytes, value: &CoreAst.Assignment) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", value := "); id(&mut out,value.value.index); return put(&mut out,"}");
+}
+fn field_assignment(out: &mut Bytes, value: &CoreAst.FieldAssignment) -> Int {
+    put(&mut out,"{target := "); id(&mut out,value.target.index);
+    put(&mut out,", value := "); id(&mut out,value.value.index); return put(&mut out,"}");
+}
+fn if_value(out: &mut Bytes, value: &CoreAst.IfValue) -> Int {
+    put(&mut out,"{condition := "); id(&mut out,value.condition.index);
+    put(&mut out,", yes := "); id(&mut out,value.yes.index);
+    put(&mut out,", no := "); id(&mut out,value.no.index); return put(&mut out,"}");
+}
+fn for_value(out: &mut Bytes, value: &CoreAst.ForValue) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", limit := "); id(&mut out,value.limit.index);
+    put(&mut out,", body := "); id(&mut out,value.body.index); return put(&mut out,"}");
+}
+fn loop_value(out: &mut Bytes, value: &CoreAst.LoopValue) -> Int {
+    put(&mut out,"{limit := "); id(&mut out,value.limit.index);
+    put(&mut out,", body := "); id(&mut out,value.body.index); return put(&mut out,"}");
+}
+fn match_arm(out: &mut Bytes, value: &CoreAst.MatchArm) -> Int {
+    put(&mut out,"{case_name := "); name(&mut out,&value.case_name);
+    put(&mut out,", binder := "); span_option(&mut out,&value.binder);
+    put(&mut out,", body := "); id(&mut out,value.body.index); return put(&mut out,"}");
+}
+fn match_value(out: &mut Bytes, value: &CoreAst.MatchValue) -> Int {
+    put(&mut out,"{value := "); id(&mut out,value.value.index); put(&mut out,", arms := ");
+    array_open(&mut out,length(&value.arms));
+    for i in 0..length(&value.arms) { separator(&mut out,i); match_arm(&mut out,&at(&value.arms,i)); }
+    array_close(&mut out,length(&value.arms)); return put(&mut out,"}");
+}
+fn stmt_kind(out: &mut Bytes, value: &CoreAst.StmtKind) -> Int {
+    put(&mut out,"(Ral.Production.Core.StmtKind.");
+    match value {
+        CoreAst.StmtKind.Let(item) => { put(&mut out,"letValue "); let_value(&mut out,item); },
+        CoreAst.StmtKind.Assign(item) => { put(&mut out,"assign "); assignment(&mut out,item); },
+        CoreAst.StmtKind.AssignField(item) => { put(&mut out,"assignField "); field_assignment(&mut out,item); },
+        CoreAst.StmtKind.Evaluate(item) => { put(&mut out,"evaluate "); id(&mut out,item.index); },
+        CoreAst.StmtKind.Return(item) => { put(&mut out,"returnValue "); id(&mut out,item.index); },
+        CoreAst.StmtKind.Conditional(item) => { put(&mut out,"conditional "); if_value(&mut out,item); },
+        CoreAst.StmtKind.Iterate(item) => { put(&mut out,"iterate "); for_value(&mut out,item); },
+        CoreAst.StmtKind.BoundedLoop(item) => { put(&mut out,"boundedLoop "); loop_value(&mut out,item); },
+        CoreAst.StmtKind.Break => { put(&mut out,"breakLoop"); },
+        CoreAst.StmtKind.Continue => { put(&mut out,"continueLoop"); },
+        CoreAst.StmtKind.Match(item) => { put(&mut out,"matchValue "); match_value(&mut out,item); }
+    }
+    return put(&mut out,")");
+}
+fn statement(out: &mut Bytes, value: &CoreAst.Stmt) -> Int {
+    put(&mut out,"{kind := "); stmt_kind(&mut out,&value.kind);
+    put(&mut out,", line := "); number(&mut out,value.line); return put(&mut out,"}");
+}
+fn block(out: &mut Bytes, value: &CoreAst.Block) -> Int {
+    put(&mut out,"{statements := "); array_open(&mut out,length(&value.statements));
+    for i in 0..length(&value.statements) { separator(&mut out,i); id(&mut out,at(&value.statements,i).index); }
+    array_close(&mut out,length(&value.statements)); return put(&mut out,"}");
+}
+fn field(out: &mut Bytes, value: &CoreAst.Field) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", ty := "); id(&mut out,value.ty.index); return put(&mut out,"}");
+}
+fn variant_case(out: &mut Bytes, value: &CoreAst.VariantCase) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", payload := "); type_option(&mut out,&value.payload); return put(&mut out,"}");
+}
+fn record_decl(out: &mut Bytes, value: &CoreAst.RecordDecl) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", isPublic := "); boolean(&mut out,value.public); put(&mut out,", fields := ");
+    array_open(&mut out,length(&value.fields));
+    for i in 0..length(&value.fields) { separator(&mut out,i); field(&mut out,&at(&value.fields,i)); }
+    array_close(&mut out,length(&value.fields)); return put(&mut out,"}");
+}
+fn variant_decl(out: &mut Bytes, value: &CoreAst.VariantDecl) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", isPublic := "); boolean(&mut out,value.public); put(&mut out,", cases := ");
+    array_open(&mut out,length(&value.cases));
+    for i in 0..length(&value.cases) { separator(&mut out,i); variant_case(&mut out,&at(&value.cases,i)); }
+    array_close(&mut out,length(&value.cases)); return put(&mut out,"}");
+}
+fn parameter(out: &mut Bytes, value: &CoreAst.Parameter) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", ty := "); id(&mut out,value.ty.index);
+    put(&mut out,", mode := "); number(&mut out,value.mode); return put(&mut out,"}");
+}
+fn function(out: &mut Bytes, value: &CoreAst.Function) -> Int {
+    put(&mut out,"{name := "); span(&mut out,&value.name);
+    put(&mut out,", isPublic := "); boolean(&mut out,value.public); put(&mut out,", parameters := ");
+    array_open(&mut out,length(&value.parameters));
+    for i in 0..length(&value.parameters) { separator(&mut out,i); parameter(&mut out,&at(&value.parameters,i)); }
+    array_close(&mut out,length(&value.parameters)); put(&mut out,", result := "); id(&mut out,value.result.index);
+    put(&mut out,", body := "); id(&mut out,value.body.index); return put(&mut out,"}");
+}
+fn symbol_table(out: &mut Bytes, value: &Symbols.Table) -> Int {
+    put(&mut out,"{pool := "); byte_list(&mut out,&value.pool);
+    put(&mut out,", starts := "); integer_list(&mut out,&value.starts);
+    put(&mut out,", sizes := "); integer_list(&mut out,&value.sizes);
+    put(&mut out,", slots := "); integer_list(&mut out,&value.slots);
+    put(&mut out,", maxEntries := "); number(&mut out,value.max_entries);
+    put(&mut out,", textCapacity := "); number(&mut out,value.text_capacity); return put(&mut out,"}");
+}
+fn name_index(out: &mut Bytes, value: &CoreAst.NameIndex) -> Int {
+    put(&mut out,"{symbols := "); symbol_table(&mut out,&value.symbols);
+    put(&mut out,", declarations := "); integer_list(&mut out,&value.declarations); return put(&mut out,"}");
+}
+
+// This is a source representation, not a parser-fidelity or compiler proof.
+// The caller must bind sourceBytes to the exact original bytes and check the
+// header before admitting the expression. IDs/spans are not normalized.
+pub fn emit(unit: &CoreAst.Module) -> Bytes {
+    let out: Bytes = bytes(67108864);
+    let digest: Bytes = sha256(&unit.source);
+    let encoded: Bytes = Encoding.hex(&digest);
+    put(&mut out,"-- source-sha256: "); put(&mut out,&encoded); put(&mut out,"\n");
+    put(&mut out,"({source := sourceBytes, name := "); span(&mut out,&unit.name);
+    put(&mut out,",\n  imports := "); array_open(&mut out,length(&unit.imports));
+    for i in 0..length(&unit.imports) { module_separator(&mut out,i); byte_list(&mut out,&at(&unit.imports,i)); }
+    array_close(&mut out,length(&unit.imports)); put(&mut out,",\n  types := "); array_open(&mut out,length(&unit.types));
+    for i in 0..length(&unit.types) { module_separator(&mut out,i); type_node(&mut out,&at(&unit.types,i)); }
+    array_close(&mut out,length(&unit.types)); put(&mut out,",\n  expressions := "); array_open(&mut out,length(&unit.expressions));
+    for i in 0..length(&unit.expressions) { module_separator(&mut out,i); expression(&mut out,&at(&unit.expressions,i)); }
+    array_close(&mut out,length(&unit.expressions)); put(&mut out,",\n  statements := "); array_open(&mut out,length(&unit.statements));
+    for i in 0..length(&unit.statements) { module_separator(&mut out,i); statement(&mut out,&at(&unit.statements,i)); }
+    array_close(&mut out,length(&unit.statements)); put(&mut out,",\n  blocks := "); array_open(&mut out,length(&unit.blocks));
+    for i in 0..length(&unit.blocks) { module_separator(&mut out,i); block(&mut out,&at(&unit.blocks,i)); }
+    array_close(&mut out,length(&unit.blocks)); put(&mut out,",\n  records := "); array_open(&mut out,length(&unit.records));
+    for i in 0..length(&unit.records) { module_separator(&mut out,i); record_decl(&mut out,&at(&unit.records,i)); }
+    array_close(&mut out,length(&unit.records)); put(&mut out,",\n  variants := "); array_open(&mut out,length(&unit.variants));
+    for i in 0..length(&unit.variants) { module_separator(&mut out,i); variant_decl(&mut out,&at(&unit.variants,i)); }
+    array_close(&mut out,length(&unit.variants)); put(&mut out,",\n  functions := "); array_open(&mut out,length(&unit.functions));
+    for i in 0..length(&unit.functions) { module_separator(&mut out,i); function(&mut out,&at(&unit.functions,i)); }
+    array_close(&mut out,length(&unit.functions)); put(&mut out,",\n  function_names := "); name_index(&mut out,&unit.function_names);
+    put(&mut out,",\n  record_names := "); name_index(&mut out,&unit.record_names);
+    put(&mut out,",\n  variant_names := "); name_index(&mut out,&unit.variant_names);
+    put(&mut out,"} : Ral.Production.Core.Module)\n");
+    return out;
+}

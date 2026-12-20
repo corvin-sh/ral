@@ -1,0 +1,3 @@
+type Wide = Int[0, 1000];
+type Small = Int[0, 10];
+fn wrong(value: Wide) -> Small { narrow[Small](value) }

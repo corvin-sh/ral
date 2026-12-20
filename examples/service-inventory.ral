@@ -1,0 +1,30 @@
+// Start-here example 5 of 5. An inventory owned by authenticated callers:
+// every row has an owner, and the runtime checks the bearer token against it.
+// `serve` needs RAL_AUTH_FILE (a JSON credential file); see docs/deploying.md.
+// Durable internal inventory service. Identity comes from runtime authentication,
+// never from a caller-provided owner header. The owner field is immutable.
+type Owner = Int[1, 1000000];
+type Quantity = Int[0, 1000000];
+enum Status { Open, Closed }
+
+table Inventory {
+  owner_id: Owner;
+  stock: Quantity;
+  reserved: Quantity;
+  total: Quantity;
+  status: Status;
+  owned by owner_id;
+  invariant conservation: row.stock + row.reserved == row.total;
+
+  keyed transition reserve(q: Quantity) {
+    require positive: q > 0;
+    require open: row.status == Status.Open;
+    require enough: row.stock >= q;
+    set stock = row.stock - q;
+    set reserved = row.reserved + q;
+  }
+
+  transition close() {
+    set status = Status.Closed;
+  }
+}

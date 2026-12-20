@@ -1,0 +1,8 @@
+// A checked callee can transfer an outcome; projecting another field must not discard it.
+type N = Int[0, 10];
+type Outcome = Result[N, N];
+record Envelope { outcome: Outcome; count: N; }
+fn wrap(incoming: Outcome) -> Envelope {
+    Envelope { outcome: incoming, count: 0 }
+}
+fn discard(incoming: Outcome) -> N { wrap(incoming).count }

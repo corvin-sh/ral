@@ -1,0 +1,154 @@
+module Buffers;
+
+// All returned Int values are the resulting length. Capacity exhaustion is a
+// checked operational error; input ranges are validated before mutating out.
+pub fn append(out: &mut Bytes, input: &Bytes) -> Int {
+    return append_bytes_to(&mut out,input,0,length(input));
+}
+
+pub fn append_range(out: &mut Bytes, input: &Bytes, start: Int, count: Int) -> Int {
+    return append_bytes_to(&mut out,input,start,count);
+}
+
+// Invalid ranges compare unequal, including an invalid empty range. Reads
+// borrow both byte strings and allocate nothing.
+pub fn range_equal(left: &Bytes, start: Int, count: Int, right: &Bytes, other_start: Int, other_count: Int) -> Bool {
+    if start < 0 || count < 0 || start > length(left) || count > length(left) - start {
+        return false;
+    } else {}
+    if other_start < 0 || other_count < 0 || other_start > length(right) || other_count > length(right) - other_start {
+        return false;
+    } else {}
+    if count != other_count { return false; } else {}
+    if count == 0 { return true; }
+    if get(left,start) != get(right,other_start) { return false; }
+    if count == 1 { return true; }
+    if get(left,start + count - 1) != get(right,other_start + count - 1) { return false; }
+    for i in 0..count - 2 {
+        if get(left, start + i + 1) != get(right, other_start + i + 1) {
+            return false;
+        } else {}
+    }
+    return true;
+}
+
+// Validate Unicode scalar UTF-8, including overlongs, surrogates and the
+// U+10FFFF upper bound. Invalid input cannot be represented as a JSON/Rust
+// UTF-8 string, so the quoting functions fail explicitly instead of emitting
+// a misleading literal. ASCII controls are valid input.
+pub fn utf8_valid(input: &Bytes) -> Bool {
+    let size: Int = length(input);
+    let i: Int = 0;
+    for step in 0..size {
+        if i == size { break; }
+        if size - i >= 8 &&
+            get(input,i) < 128 && get(input,i + 1) < 128 &&
+            get(input,i + 2) < 128 && get(input,i + 3) < 128 &&
+            get(input,i + 4) < 128 && get(input,i + 5) < 128 &&
+            get(input,i + 6) < 128 && get(input,i + 7) < 128 {
+            i = i + 8;
+            continue;
+        }
+        let a: Int = get(input,i);
+        if a < 128 {
+            i = i + 1;
+        } else {
+            if a < 194 || a > 244 { return false; } else {}
+            let width: Int = 2;
+            if a >= 224 { width = 3; } else {}
+            if a >= 240 { width = 4; } else {}
+            if width > size - i { return false; } else {}
+            let b: Int = get(input, i + 1);
+            if b < 128 || b > 191 { return false; } else {}
+            if a == 224 && b < 160 { return false; } else {}
+            if a == 237 && b > 159 { return false; } else {}
+            if a == 240 && b < 144 { return false; } else {}
+            if a == 244 && b > 143 { return false; } else {}
+            if width > 2 {
+                let c: Int = get(input, i + 2);
+                if c < 128 || c > 191 { return false; } else {}
+            } else {}
+            if width > 3 {
+                let d: Int = get(input, i + 3);
+                if d < 128 || d > 191 { return false; } else {}
+            } else {}
+            i = i + width;
+        }
+    }
+    return i == size;
+}
+
+fn hex_digit(n: Int) -> Int {
+    if n < 10 { return 48 + n; } else { return 87 + n; }
+}
+
+// JSON: double quotes and backslashes escaped, slash left literal; control
+// bytes use \b \f \n \r \t or \u00XX. Other valid UTF-8 bytes are unchanged.
+pub fn quote_json(input: &Bytes, cap: Int) -> Bytes {
+    if !utf8_valid(input) { return fail[Bytes]("invalid UTF-8 in JSON string"); } else {}
+    let out: Bytes = bytes(cap);
+    push_to(&mut out, 34);
+    for i in 0..length(input) {
+        let b: Int = get(input, i);
+        if b == 34 || b == 92 {
+            push_to(&mut out, 92);
+            push_to(&mut out, b);
+        } else {
+            if b == 8 || b == 9 || b == 10 || b == 12 || b == 13 {
+                push_to(&mut out, 92);
+                if b == 8 { push_to(&mut out, 98); } else {
+                    if b == 9 { push_to(&mut out, 116); } else {
+                        if b == 10 { push_to(&mut out, 110); } else {
+                            if b == 12 { push_to(&mut out, 102); } else { push_to(&mut out, 114); }
+                        }
+                    }
+                }
+            } else {
+                if b < 32 {
+                    push_to(&mut out, 92);
+                    push_to(&mut out, 117);
+                    push_to(&mut out, 48);
+                    push_to(&mut out, 48);
+                    push_to(&mut out, hex_digit(b / 16));
+                    push_to(&mut out, hex_digit(b % 16));
+                } else { push_to(&mut out, b); }
+            }
+        }
+    }
+    push_to(&mut out, 34);
+    return out;
+}
+
+// Ordinary Rust UTF-8 string literal: quote, backslash, LF/CR/TAB and NUL
+// use standard escapes; other C0 controls and DEL use ASCII \xNN. Slash and
+// non-ASCII valid UTF-8 remain literal. The caller supplies total output cap.
+pub fn quote_rust(input: &Bytes, cap: Int) -> Bytes {
+    if !utf8_valid(input) { return fail[Bytes]("invalid UTF-8 in Rust string"); } else {}
+    let out: Bytes = bytes(cap);
+    push_to(&mut out, 34);
+    for i in 0..length(input) {
+        let b: Int = get(input, i);
+        if b == 34 || b == 92 {
+            push_to(&mut out, 92);
+            push_to(&mut out, b);
+        } else {
+            if b == 0 || b == 9 || b == 10 || b == 13 {
+                push_to(&mut out, 92);
+                if b == 0 { push_to(&mut out, 48); } else {
+                    if b == 9 { push_to(&mut out, 116); } else {
+                        if b == 10 { push_to(&mut out, 110); } else { push_to(&mut out, 114); }
+                    }
+                }
+            } else {
+                if b < 32 || b == 127 {
+                    push_to(&mut out, 92);
+                    push_to(&mut out, 120);
+                    push_to(&mut out, hex_digit(b / 16));
+                    push_to(&mut out, hex_digit(b % 16));
+                } else { push_to(&mut out, b); }
+            }
+        }
+    }
+    push_to(&mut out, 34);
+    return out;
+}

@@ -1,0 +1,21 @@
+// UTF-8 text lengths are bytes, not Unicode scalar counts; bytes retain 0xFF.
+type Label = Text[16];
+type Raw = Bytes[4];
+type Count = Int[0, 16];
+record Pair { label: Label; raw: Raw; }
+
+fn pair() -> Pair {
+    Pair { label: text[Label]("🙂"), raw: bytes[Raw]("00FF") }
+}
+
+fn label_size() -> Count { length[Count](pair().label) }
+fn raw_size() -> Count { length[Count](pair().raw) }
+
+table Lengths {
+    label_bytes: Count;
+    raw_bytes: Count;
+    transition measure() {
+        set label_bytes = label_size();
+        set raw_bytes = raw_size();
+    }
+}

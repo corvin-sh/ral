@@ -1,0 +1,65 @@
+module CoreAst;
+import "stdlib/symbols.ral";
+
+// Every ID is local to one Module arena. Borrow the module containing an ID;
+// do not transfer raw indices between source modules.
+pub record Span { start: Int; length: Int; line: Int; }
+pub record Name { parts: Seq[Span]; }
+pub record TypeId { index: Int; }
+pub record ExprId { index: Int; }
+pub record StmtId { index: Int; }
+pub record BlockId { index: Int; }
+pub record TypePair { first: TypeId; second: TypeId; }
+pub variant TypeKind {
+    Integer, Boolean, ByteString, ProcessValue,
+    Sequence(TypeId), Optional(TypeId), Outcome(TypePair), Named(Name)
+}
+pub record Type { kind: TypeKind; line: Int; }
+pub record BorrowValue { mutable: Bool; value: ExprId; }
+pub record FieldValue { value: ExprId; field: Span; }
+pub record NamedValue { name: Span; value: ExprId; }
+pub record RecordValue { name: Name; fields: Seq[NamedValue]; }
+pub record CallValue { name: Name; generics: Seq[TypeId]; arguments: Seq[ExprId]; }
+pub record CaseValue { name: Name; member: Span; payload: Option[ExprId]; }
+pub record UnaryValue { op: Span; value: ExprId; }
+pub record BinaryValue { op: Span; left: ExprId; right: ExprId; }
+pub variant ExprKind {
+    Integer(Int), Boolean(Bool), Text(Bytes), Variable(Span), Borrow(BorrowValue),
+    Field(FieldValue), Record(RecordValue), Call(CallValue), Case(CaseValue),
+    Unary(UnaryValue), Binary(BinaryValue)
+}
+pub record Expr { kind: ExprKind; line: Int; }
+pub record LetValue { name: Span; ty: TypeId; value: ExprId; }
+pub record Assignment { name: Span; value: ExprId; }
+pub record FieldAssignment { target: ExprId; value: ExprId; }
+pub record IfValue { condition: ExprId; yes: BlockId; no: BlockId; }
+pub record ForValue { name: Span; limit: ExprId; body: BlockId; }
+pub record LoopValue { limit: ExprId; body: BlockId; }
+pub record MatchArm { case_name: Name; binder: Option[Span]; body: BlockId; }
+pub record MatchValue { value: ExprId; arms: Seq[MatchArm]; }
+pub variant StmtKind {
+    Let(LetValue), Assign(Assignment), AssignField(FieldAssignment), Evaluate(ExprId), Return(ExprId),
+    Conditional(IfValue), Iterate(ForValue), BoundedLoop(LoopValue), Break, Continue,
+    Match(MatchValue)
+}
+pub record Stmt { kind: StmtKind; line: Int; }
+pub record Block { statements: Seq[StmtId]; }
+pub record Field { name: Span; ty: TypeId; }
+pub record VariantCase { name: Span; payload: Option[TypeId]; }
+pub record RecordDecl { name: Span; public: Bool; fields: Seq[Field]; }
+pub record VariantDecl { name: Span; public: Bool; cases: Seq[VariantCase]; }
+// Parameter mode: 0 owned, 1 shared nonescaping borrow, 2 exclusive borrow.
+pub record Parameter { name: Span; ty: TypeId; mode: Int; }
+pub record Function { name: Span; public: Bool; parameters: Seq[Parameter]; result: TypeId; body: BlockId; }
+// Symbol IDs map to the first declaration index, including malformed duplicates.
+pub record NameIndex { symbols: Symbols.Table; declarations: Seq[Int]; }
+pub record Module {
+    source: Bytes; name: Span; imports: Seq[Bytes];
+    types: Seq[Type]; expressions: Seq[Expr]; statements: Seq[Stmt]; blocks: Seq[Block];
+    records: Seq[RecordDecl]; variants: Seq[VariantDecl]; functions: Seq[Function];
+    function_names: NameIndex; record_names: NameIndex; variant_names: NameIndex;
+}
+
+pub fn text(unit: &Module, span: &Span, capacity: Int) -> Bytes {
+    return slice(&unit.source, span.start, span.length, capacity);
+}

@@ -1,0 +1,14 @@
+// The runtime owns the key and ledger; neither is available to this body.
+type Count = Int[0, 1000000];
+table Counter {
+  value: Count;
+  enabled: Bool;
+  keyed transition add(delta: Count) {
+    require enabled: row.enabled;
+    require room: delta <= 1000000 - row.value;
+    set value = row.value + delta;
+  }
+  transition disable() {
+    set enabled = false;
+  }
+}

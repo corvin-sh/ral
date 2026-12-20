@@ -1,0 +1,28 @@
+name: Bug report
+description: The compiler, runtime or a generated binary did something wrong.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: program
+    attributes:
+      label: Smallest RAL program that shows it
+      render: text
+  - type: textarea
+    id: output
+    attributes:
+      label: Full output of `ralc check` / `ralc build`
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`ralc --version`, `z3 --version`, OS"
+    validations:
+      required: true

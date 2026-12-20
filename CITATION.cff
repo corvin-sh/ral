@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use RAL in your research, please cite it as below."
+title: "RAL: Restricted API Language"
+type: software
+authors:
+  - family-names: Dereviankin
+    given-names: Aleksei
+version: 0.1.0
+license: FSL-1.1-ALv2
+repository-code: "https://github.com/corvin-sh/ral"
+abstract: >-
+  A restricted language for stateful APIs. The compiler checks every
+  program's contracts and invariants with the Z3 solver and rejects programs
+  it cannot prove, then generates a native HTTP and SQLite service.
+keywords:
+  - programming language
+  - compiler
+  - formal verification
+  - SMT
+  - Lean 4

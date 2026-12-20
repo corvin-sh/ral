@@ -1,0 +1,27 @@
+// Checked native arithmetic beyond i64, retained in fixed-capacity stack values.
+type Count = Int[0, 2];
+type Wide = BigInt[192];
+type Mills = Decimal[3, -100000, 100000];
+type Dollars = Decimal[2, -10000, 10000];
+fn beyond_i64() -> Bool {
+    big[Wide]("18446744073709551616") + big[Wide]("18446744073709551616")
+        == big[Wide]("36893488147419103232")
+}
+fn signed_half_away() -> Bool {
+    round[Dollars](decimal[Mills](-1.235)) == decimal[Dollars](-1.24) &&
+    round[Dollars](decimal[Mills](1.235)) == decimal[Dollars](1.24)
+}
+fn decimal_math() -> Bool {
+    multiply[Dollars](decimal[Dollars](1.50), decimal[Dollars](2.00)) == decimal[Dollars](3.00) &&
+    divide[Dollars](decimal[Dollars](3.00), decimal[Dollars](2.00)) == decimal[Dollars](1.50)
+}
+table ProofGate {
+    count: Count;
+    transition step() {
+        require verified_wide_math: beyond_i64();
+        require verified_rounding: signed_half_away();
+        require verified_exact_decimal: decimal_math();
+        require room: row.count < 2;
+        set count = row.count + 1;
+    }
+}

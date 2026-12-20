@@ -1,0 +1,98 @@
+module SelftestParserAst;
+import "compiler/ast.ral";
+import "compiler/parser.ral";
+import "compiler/verify.ral";
+import "compiler/paths.ral";
+import "compiler/selftestsupport.ral";
+import "compiler/selftestparserhelpers.ral";
+import "stdlib/buffers.ral";
+
+fn comment_span(program: &Ast.Program, spelling: &Bytes) -> Ast.Span {
+    if length(spelling) > length(program.source) { return fail[Ast.Span]("missing malformed name in legal comment"); }
+    for i in 0..length(program.source) - length(spelling) + 1 {
+        if Buffers.range_equal(&program.source,i,length(spelling),spelling,0,length(spelling)) {
+            return Ast.Span {start:i,length:length(spelling),line:1};
+        }
+    }
+    return fail[Ast.Span]("missing malformed name in legal comment");
+}
+fn check_accepted(program: &Ast.Program) -> Int {
+    let root: Bytes = Paths.suffix("ast-valid-",&host_stamp());
+    match Verify.check(program,&root,false) {
+        Result.Ok(_) => { return 1; },
+        Result.Err(problem) => { return fail[Int](&problem); }
+    }
+}
+fn check_rejected(program: &Ast.Program) -> Int {
+    let root: Bytes = Paths.suffix("ast-test-",&host_stamp());
+    match Verify.check(program,&root,false) {
+        Result.Ok(_) => { return fail[Int]("malformed direct AST passed checker"); },
+        Result.Err(problem) => { return 1; }
+    }
+}
+fn owner() -> Int {
+    let program: Ast.Program = SelftestParserHelpers.parse("// not_declared\ntype Owner = Int[0, 10]; type Units = Int[0, 10]; table Inventory { stock: Units; owner_id: Owner; reserved: Units; owned by owner_id; invariant conservation: row.stock + row.reserved == 10; keyed transition reserve(q: Units) { require positive: q > 0; require enough: row.stock >= q; set stock = row.stock - q; set reserved = row.reserved + q; } }");
+    let checks: Int = check_accepted(&program);
+    let owner_name: Ast.Span = comment_span(&program,"not_declared");
+    let original: Ast.Table = pop[Ast.Table](&mut program.tables);
+    append_to[Ast.Table](&mut program.tables,Ast.Table {
+        name:original.name,fields:original.fields,owner:some[Ast.Span](owner_name),tenant:original.tenant,
+        policies:original.policies,version:original.version,uniques:original.uniques,indexes:original.indexes,
+        foreign_keys:original.foreign_keys,audit:original.audit,observe:original.observe,
+        invariants:original.invariants,transitions:original.transitions,line:original.line
+    });
+    checks = checks + check_rejected(&program);
+    return SelftestSupport.record("verify::tests::direct_ast_cannot_bypass_ownership_field_validation",checks);
+}
+fn invalid_type() -> Int {
+    let program: Ast.Program = SelftestParserHelpers.parse("// bad;name\ntype N = Int[0, 1];");
+    let checks: Int = check_accepted(&program);
+    let malformed: Ast.Span = comment_span(&program,"bad;name");
+    let original: Ast.TypeDecl = pop[Ast.TypeDecl](&mut program.types);
+    append_to[Ast.TypeDecl](&mut program.types,Ast.TypeDecl {name:malformed,shape:original.shape,line:original.line});
+    checks = checks + check_rejected(&program);
+    return SelftestSupport.record("verify::tests::malformed_ast_identifiers_cannot_bypass_parser_validation",checks);
+}
+fn invalid_binders() -> Int {
+    let names: Seq[Bytes] = seq[Bytes](5);
+    append_to[Bytes](&mut names,"row"); append_to[Bytes](&mut names,"_");
+    append_to[Bytes](&mut names,"Option"); append_to[Bytes](&mut names,"Result");
+    append_to[Bytes](&mut names,"bad;name");
+    let checks: Int = 0;
+    for i in 0..length(names) {
+        let program: Ast.Program = SelftestParserHelpers.parse("// row _ Option Result bad;name\ntype N = Int[0, 10]; type M = Option[N]; fn use(x: M) -> N { match x { M.None => 0, M.Some(value) => value } }");
+        checks = checks + check_accepted(&program);
+        let wrong: Ast.Span = comment_span(&program,&at(names,i));
+        let root_index: Int = at(program.functions,0).body.index;
+        checks = checks + SelftestSupport.expect(root_index == length(program.exprs)-1,"match is not terminal AST node");
+        let original: Ast.Expr = pop[Ast.Expr](&mut program.exprs);
+        let matched: Bool = false;
+        let original_kind: Ast.ExprKind = original.kind;
+        match original_kind {
+            Ast.ExprKind.Match(value) => {
+                checks = checks + SelftestSupport.expect(length(value.arms) == 2,"direct AST match arms absent");
+                matched = true;
+                let changed: Ast.MatchArm = pop[Ast.MatchArm](&mut value.arms);
+                append_to[Ast.MatchArm](&mut value.arms,Ast.MatchArm {
+                    ty:changed.ty,case_name:changed.case_name,binding:some[Ast.Span](wrong),
+                    value:changed.value,line:changed.line
+                });
+                append_to[Ast.Expr](&mut program.exprs,Ast.Expr {
+                    kind:Ast.ExprKind.Match(Ast.MatchValue {value:value.value,arms:value.arms}),line:original.line
+                });
+            },
+            Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+            Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+            Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+            Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+            Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+            Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+            Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+            Ast.ExprKind.Binary(_) => {}, Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}
+        }
+        checks = checks + SelftestSupport.expect(matched,"expected match root for direct AST binder mutation");
+        checks = checks + check_rejected(&program);
+    }
+    return SelftestSupport.record("verify::tests::direct_ast_sum_binders_cannot_bypass_identifier_rules",checks);
+}
+pub fn run() -> Int { return owner() + invalid_type() + invalid_binders(); }

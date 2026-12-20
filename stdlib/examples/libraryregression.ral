@@ -1,0 +1,100 @@
+module LibraryRegression;
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+import "stdlib/symbols.ral";
+import "stdlib/diagnostics.ral";
+
+fn expect(condition: Bool, message: &Bytes) -> Int {
+    if !condition { return fail[Int](message); } else {}
+    return 0;
+}
+
+pub fn main() -> Int {
+    let input: Bytes = "abcdef";
+    let output: Bytes = bytes(3);
+    Buffers.append_range(&mut output, &input, 2, 3);
+    expect(equal(&output, &"cde"), &"append_range");
+    expect(Buffers.range_equal(&output, 0, 3, &input, 2, 3), &"range equal");
+    expect(!Buffers.range_equal(&output, 4, 0, &input, 2, 0), &"invalid empty range");
+    expect(Buffers.range_equal(&input,6,0,&output,3,0), &"valid empty ranges");
+    expect(Buffers.range_equal(&"a",0,1,&"a",0,1), &"single-byte range");
+    expect(!Buffers.range_equal(&"ab",0,2,&"ac",0,2), &"two-byte tail mismatch");
+    expect(!Buffers.range_equal(&"abc",0,3,&"axc",0,3), &"interior mismatch");
+    expect(equal(&Buffers.quote_json(&"/\né", 16), &"\"/\\né\""), &"JSON slash, newline, UTF-8");
+    expect(equal(&Buffers.quote_rust(&"/\né", 16), &"\"/\\né\""), &"Rust slash, newline, UTF-8");
+    let control: Bytes = bytes(1);
+    push_to(&mut control, 1);
+    expect(equal(&Buffers.quote_json(&control, 8), &"\"\\u0001\""), &"JSON C0 escape");
+    expect(equal(&Buffers.quote_rust(&control, 6), &"\"\\x01\""), &"Rust C0 escape");
+    let punctuation: Bytes = bytes(2);
+    push_to(&mut punctuation, 34);
+    push_to(&mut punctuation, 92);
+    let quoted: Bytes = bytes(6);
+    push_to(&mut quoted, 34);
+    push_to(&mut quoted, 92);
+    push_to(&mut quoted, 34);
+    push_to(&mut quoted, 92);
+    push_to(&mut quoted, 92);
+    push_to(&mut quoted, 34);
+    expect(equal(&Buffers.quote_json(&punctuation, 6), &quoted), &"JSON quote and backslash");
+    let invalid: Bytes = bytes(3);
+    push_to(&mut invalid,237); push_to(&mut invalid,160); push_to(&mut invalid,128);
+    for prefix in 0..9 {
+        let valid: Bytes = bytes(prefix + 17);
+        let malformed: Bytes = bytes(prefix + 3);
+        for padding in 0..prefix {
+            push_to(&mut valid,65); push_to(&mut malformed,65);
+        }
+        Buffers.append(&mut valid,&"é界𐀀12345678");
+        Buffers.append(&mut malformed,&invalid);
+        expect(Buffers.utf8_valid(&valid), &"UTF-8 crossing ASCII block boundaries");
+        expect(!Buffers.utf8_valid(&malformed), &"surrogate crossing ASCII block boundaries");
+    }
+    expect(equal(&Numbers.format_i64(0,1),&"0"), &"zero decimal formatting");
+    expect(equal(&Numbers.format_i64(1000,4),&"1000"), &"decimal trailing zeros");
+    expect(equal(&Numbers.format_i64(-1000,5),&"-1000"), &"negative decimal trailing zeros");
+    expect(equal(&Buffers.quote_rust(&punctuation, 6), &quoted), &"Rust quote and backslash");
+
+    match Numbers.parse_i64(&"-9223372036854775808") {
+        Result.Ok(n) => { expect(equal(&Numbers.format_i64(n, 20), &"-9223372036854775808"), &"i64 MIN round trip"); },
+        Result.Err(reason) => { return fail[Int](&reason); }
+    }
+    match Numbers.parse_i64(&"9223372036854775807") {
+        Result.Ok(n) => { expect(equal(&Numbers.format_i64(n, 19), &"9223372036854775807"), &"i64 MAX round trip"); },
+        Result.Err(reason) => { return fail[Int](&reason); }
+    }
+    match Numbers.parse_i64(&"-9223372036854775809") {
+        Result.Ok(n) => { return fail[Int]("accepted i64 MIN - 1"); },
+        Result.Err(reason) => {}
+    }
+    match Numbers.parse_i64(&"9223372036854775808") {
+        Result.Ok(n) => { return fail[Int]("accepted i64 MAX + 1"); },
+        Result.Err(reason) => {}
+    }
+    match Numbers.parse_i64(&"+") {
+        Result.Ok(n) => { return fail[Int]("accepted sign without digits"); },
+        Result.Err(reason) => {}
+    }
+    match Numbers.parse_i64(&"12x") {
+        Result.Ok(n) => { return fail[Int]("accepted invalid digit"); },
+        Result.Err(reason) => {}
+    }
+
+    // A one-byte difference of five hashes to the same slot when there are
+    // five slots. Both full byte strings must survive and receive stable IDs.
+    let table: Symbols.Table = Symbols.new(2, 2);
+    let a: Bytes = "a";
+    let f: Bytes = "f";
+    expect(Symbols.intern(&mut table, &a, 0, 1) == 0, &"first ID");
+    expect(Symbols.intern(&mut table, &f, 0, 1) == 1, &"colliding ID");
+    expect(Symbols.intern(&mut table, &a, 0, 1) == 0, &"stable reinterning");
+    expect(equal(&Symbols.text(&table, 1, 1), &"f"), &"collision-checked text");
+    match Symbols.find(&table, &f, 0, 1) {
+        Option.Some(id) => { expect(id == 1, &"collision-checked find"); },
+        Option.None => { return fail[Int]("lost colliding symbol"); }
+    }
+    let span: Diagnostics.Span = Diagnostics.Span { start: 2, length: 3, line: 9 };
+    expect(span.start == 2, &"span offset");
+    expect(equal(&Diagnostics.render(&"src/a.ral", span.line, &"bad", 17), &"src/a.ral:9: bad"), &"diagnostic rendering");
+    return 0;
+}

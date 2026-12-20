@@ -1,0 +1,14 @@
+type Owner = Int[0, 10];
+type Count = Int[0, 100];
+table Owned {
+  owner_id: Owner;
+  value: Count;
+  owned by owner_id;
+  keyed transition bump(n: Count) {
+    require room: n <= 100 - row.value;
+    set value = row.value + n;
+  }
+}
+route create_v1 { method: POST; table: Owned; version: 1; format: json; }
+route bump_v1 { method: POST; table: Owned; transition: bump; version: 1; format: json; }
+route read_v1 { method: GET; table: Owned; version: 1; format: json; stream; }

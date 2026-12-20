@@ -1,0 +1,153 @@
+module CoreLex;
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+// Tokens borrow byte ranges of the original source. A quoted token's range includes
+// the delimiters; only decode_literal materializes its unescaped contents.
+// code: EOF=0, identifiers=-1, integers=-2, strings=-3, ASCII punctuation
+// uses its byte; paired punctuation uses first*128+second. Reserved words
+// occupy 256..272; record/variant (273/274) remain contextual identifiers.
+pub record Token { kind: Int; code: Int; start: Int; length: Int; line: Int; }
+
+fn keyword(input: &Bytes, start: Int, size: Int) -> Int {
+    if size == 2 {
+        if Buffers.range_equal(input,start,size,&"fn",0,2) { return 256; }
+        if Buffers.range_equal(input,start,size,&"if",0,2) { return 257; }
+        if Buffers.range_equal(input,start,size,&"in",0,2) { return 258; }
+    } else if size == 3 {
+        if Buffers.range_equal(input,start,size,&"pub",0,3) { return 259; }
+        if Buffers.range_equal(input,start,size,&"let",0,3) { return 260; }
+        if Buffers.range_equal(input,start,size,&"for",0,3) { return 261; }
+        if Buffers.range_equal(input,start,size,&"mut",0,3) { return 262; }
+    } else if size == 4 {
+        if Buffers.range_equal(input,start,size,&"loop",0,4) { return 263; }
+        if Buffers.range_equal(input,start,size,&"else",0,4) { return 264; }
+        if Buffers.range_equal(input,start,size,&"true",0,4) { return 265; }
+    } else if size == 5 {
+        if Buffers.range_equal(input,start,size,&"break",0,5) { return 266; }
+        if Buffers.range_equal(input,start,size,&"match",0,5) { return 267; }
+        if Buffers.range_equal(input,start,size,&"false",0,5) { return 268; }
+    } else if size == 6 {
+        if Buffers.range_equal(input,start,size,&"module",0,6) { return 269; }
+        if Buffers.range_equal(input,start,size,&"import",0,6) { return 270; }
+        if Buffers.range_equal(input,start,size,&"return",0,6) { return 271; }
+        if Buffers.range_equal(input,start,size,&"record",0,6) { return 273; }
+    } else if size == 7 {
+        if Buffers.range_equal(input,start,size,&"variant",0,7) { return 274; }
+    } else if size == 8 {
+        if Buffers.range_equal(input,start,size,&"continue",0,8) { return 272; }
+    }
+    return -1;
+}
+
+fn symbol(c: Int) -> Bool {
+    return c == 40 || c == 41 || c == 123 || c == 125 || c == 91 || c == 93 ||
+        c == 58 || c == 59 || c == 44 || c == 46 || c == 43 || c == 45 ||
+        c == 42 || c == 47 || c == 37 || c == 33 || c == 61 || c == 60 ||
+        c == 62 || c == 38 || c == 124;
+}
+fn paired(a: Int, b: Int) -> Bool {
+    return (a == 45 && b == 62) || (a == 61 && (b == 62 || b == 61)) ||
+        (a == 33 && b == 61) || (a == 60 && b == 61) || (a == 62 && b == 61) ||
+        (a == 38 && b == 38) || (a == 124 && b == 124) || (a == 46 && b == 46);
+}
+fn diagnostic(line: Int, message: &Bytes) -> Bytes {
+    let out: Bytes = bytes(256);
+    Buffers.append(&mut out,&"line ");
+    let digits: Bytes = Numbers.format_i64(line,24);
+    Buffers.append(&mut out,&digits);
+    Buffers.append(&mut out,&": ");
+    Buffers.append(&mut out,message);
+    return out;
+}
+
+// The shared bytes library rejects overlong, surrogate and out-of-range UTF-8.
+pub fn valid_utf8(input: &Bytes) -> Bool { return Buffers.utf8_valid(input); }
+
+pub fn scan(input: &Bytes) -> Result[Seq[Token],Bytes] {
+    if !valid_utf8(input) { return err[Seq[Token],Bytes](diagnostic(1,&"invalid UTF-8 source")); } else { }
+    let size: Int = length(input);
+    let tokens: Seq[Token] = seq[Token](size + 1);
+    let pos: Int = 0;
+    let line: Int = 1;
+    loop size + 1 {
+        if pos == size { break; } else { }
+        let c: Int = get(input,pos);
+        if c == 32 || c == 9 || c == 13 { pos = pos + 1; }
+        else if c == 10 { pos = pos + 1; line = line + 1; }
+        else if c == 47 && pos + 1 < size && get(input,pos + 1) == 47 {
+            pos = pos + 2;
+            loop size + 1 {
+                if pos == size || get(input,pos) == 10 { break; } else { pos = pos + 1; }
+            }
+        } else if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            let start: Int = pos;
+            pos = pos + 1;
+            loop size + 1 {
+                if pos == size { break; } else { }
+                let next: Int = get(input,pos);
+                if (next >= 65 && next <= 90) || (next >= 97 && next <= 122) || next == 95 ||
+                    (next >= 48 && next <= 57) { pos = pos + 1; } else { break; }
+            }
+            append_to[Token](&mut tokens,Token {kind:1,code:keyword(input,start,pos - start),start:start,length:pos - start,line:line});
+        } else if c >= 48 && c <= 57 {
+            let start: Int = pos;
+            pos = pos + 1;
+            loop size + 1 {
+                if pos == size { break; }
+                let next: Int = get(input,pos);
+                if next < 48 || next > 57 { break; } else { pos = pos + 1; }
+            }
+            append_to[Token](&mut tokens,Token {kind:2,code:-2,start:start,length:pos - start,line:line});
+        } else if c == 34 {
+            let start: Int = pos;
+            pos = pos + 1;
+            let closed: Bool = false;
+            loop size + 1 {
+                if pos == size { break; } else { }
+                let next: Int = get(input,pos);
+                if next == 34 { pos = pos + 1; closed = true; break; } else { }
+                if next == 10 { return err[Seq[Token],Bytes](diagnostic(line,&"newline in string")); } else { }
+                if next == 92 {
+                    pos = pos + 1;
+                    if pos == size { return err[Seq[Token],Bytes](diagnostic(line,&"unterminated escape")); } else { }
+                    let escaped: Int = get(input,pos);
+                    if escaped != 110 && escaped != 114 && escaped != 116 && escaped != 34 && escaped != 92 {
+                        return err[Seq[Token],Bytes](diagnostic(line,&"invalid escape"));
+                    } else { }
+                } else { }
+                pos = pos + 1;
+            }
+            if !closed { return err[Seq[Token],Bytes](diagnostic(line,&"unterminated string")); } else { }
+            append_to[Token](&mut tokens,Token {kind:3,code:-3,start:start,length:pos - start,line:line});
+        } else if symbol(c) {
+            let start: Int = pos;
+            pos = pos + 1;
+            let code: Int = c;
+            if pos < size && paired(c,get(input,pos)) { code = c * 128 + get(input,pos); pos = pos + 1; }
+            else if c == 124 { return err[Seq[Token],Bytes](diagnostic(line,&"incomplete operator")); } else { }
+            append_to[Token](&mut tokens,Token {kind:4,code:code,start:start,length:pos - start,line:line});
+        } else { return err[Seq[Token],Bytes](diagnostic(line,&"unexpected character")); }
+    }
+    append_to[Token](&mut tokens,Token {kind:0,code:0,start:size,length:0,line:line});
+    return ok[Seq[Token],Bytes](tokens);
+}
+
+pub fn decode_literal(input: &Bytes, start: Int, count: Int) -> Bytes {
+    let out: Bytes = bytes(count - 2);
+    let offset: Int = 1;
+    loop count + 1 {
+        if offset >= count - 1 { break; } else { }
+        let c: Int = get(input,start + offset);
+        if c == 92 {
+            offset = offset + 1;
+            let escaped: Int = get(input,start + offset);
+            if escaped == 110 { push_to(&mut out,10); }
+            else if escaped == 114 { push_to(&mut out,13); }
+            else if escaped == 116 { push_to(&mut out,9); }
+            else { push_to(&mut out,escaped); }
+        } else { push_to(&mut out,c); }
+        offset = offset + 1;
+    }
+    return out;
+}

@@ -1,0 +1,15 @@
+// Operator must set RAL_AUTH_FILE and RAL_HTTP_APPROVED_IPS.
+// A local test binds 127.0.0.1 and rewrites the declared port when building.
+type Count = Int[0, 10];
+client CountService {
+  host: unresolvable.invalid;
+  port: 18443;
+  timeout: 200;
+  tls: false;
+  path: /effect;
+  method: POST;
+  ready: /health;
+  request { count: Count; }
+  response { count: Count; }
+  permit role 3;
+}

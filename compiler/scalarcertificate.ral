@@ -1,0 +1,987 @@
+module ScalarCertificate;
+import "compiler/ast.ral";
+import "compiler/loweringvalidation.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+
+// The target decoder consumes native Rust bytes, not Codegen output or a
+// source expression oracle. Decoding requires complete consumption.
+pub record Signature { params: Seq[Bool]; result_boolean: Bool; }
+pub record Decoded { lean: Bytes; kind: Int; boolean: Bool; }
+record Event { kind: Int; op: Int; index: Int; count: Int; start: Int; }
+record Cursor { position: Int; }
+
+fn num(out: &mut Bytes, value: Int) -> Int {
+    let text: Bytes = Numbers.format_i64(value,21);
+    return Buffers.append(&mut out,&text);
+}
+fn quote(out: &mut Bytes, text: &Bytes) -> Int {
+    let quoted: Bytes = Buffers.quote_rust(text,length(text)*4+4);
+    return Buffers.append(&mut out,&quoted);
+}
+fn consume(text: &Bytes, cursor: &mut Cursor, literal: &Bytes) -> Bool {
+    if Buffers.range_equal(text,cursor.position,length(literal),literal,0,length(literal)) {
+        cursor.position = cursor.position + length(literal);
+        return true;
+    } else { return false; }
+}
+fn starts(text: &Bytes, cursor: &Cursor, literal: &Bytes) -> Bool {
+    return Buffers.range_equal(text,cursor.position,length(literal),literal,0,length(literal));
+}
+fn decimal(text: &Bytes, cursor: &mut Cursor, signed: Bool) -> Result[Int,Bytes] {
+    let begin: Int = cursor.position;
+    if signed && cursor.position < length(text) && get(text,cursor.position) == 45 { cursor.position = cursor.position + 1; } else {}
+    let digits: Int = cursor.position;
+    for i in 0..length(text) - cursor.position {
+        let c: Int = get(text,cursor.position);
+        if c >= 48 && c <= 57 { cursor.position = cursor.position + 1; } else { break; }
+    }
+    if cursor.position == digits { return err[Int,Bytes]("invalid target integer literal"); } else {}
+    let literal: Bytes = slice(text,begin,cursor.position-begin,21);
+    return Numbers.parse_i64(&literal);
+}
+fn op_name(op: Int) -> Bytes {
+    if op == 1 { return "add"; } else {}
+    if op == 2 { return "sub"; } else {}
+    if op == 3 { return "mul"; } else {}
+    if op == 4 { return "lt"; } else {}
+    if op == 5 { return "le"; } else {}
+    if op == 6 { return "gt"; } else {}
+    if op == 7 { return "ge"; } else {}
+    if op == 8 { return "eq"; } else {}
+    if op == 9 { return "ne"; } else {}
+    if op == 10 { return "and"; } else {}
+    if op == 11 { return "or"; } else {}
+    return fail[Bytes]("unknown scalar operation");
+}
+fn scalar(tag: &Bytes, ctor: &Bytes, value: Int, cap: Int) -> Decoded {
+    let out: Bytes = bytes(cap);
+    Buffers.append(&mut out,"("); Buffers.append(&mut out,tag); Buffers.append(&mut out,"."); Buffers.append(&mut out,ctor);
+    Buffers.append(&mut out," ");
+    if equal(ctor,"int") { Buffers.append(&mut out,"("); } else {}
+    num(&mut out,value);
+    if equal(ctor,"int") { Buffers.append(&mut out," : Int)"); } else {}
+    Buffers.append(&mut out,")");
+    return Decoded { lean: out, kind: 1, boolean: false };
+}
+fn bool_scalar(tag: &Bytes, value: Bool, cap: Int) -> Decoded {
+    let out: Bytes = bytes(cap);
+    Buffers.append(&mut out,"("); Buffers.append(&mut out,tag);
+    if value { Buffers.append(&mut out,".bool true)"); } else { Buffers.append(&mut out,".bool false)"); }
+    return Decoded { lean: out, kind: 1, boolean: true };
+}
+fn slot(tag: &Bytes, index: Int, boolean: Bool, cap: Int) -> Decoded {
+    let out: Bytes = bytes(cap);
+    Buffers.append(&mut out,"("); Buffers.append(&mut out,tag); Buffers.append(&mut out,".slot "); num(&mut out,index);
+    if boolean { Buffers.append(&mut out," true)"); } else { Buffers.append(&mut out," false)"); }
+    return Decoded { lean: out, kind: 2, boolean: boolean };
+}
+fn unary(tag: &Bytes, op: Int, inner: Decoded, cap: Int) -> Decoded {
+    let out: Bytes = bytes(cap);
+    Buffers.append(&mut out,"("); Buffers.append(&mut out,tag);
+    if op == 1 { Buffers.append(&mut out,".neg "); } else { Buffers.append(&mut out,".not "); }
+    Buffers.append(&mut out,&inner.lean); Buffers.append(&mut out,")");
+    return Decoded { lean: out, kind: 1, boolean: op == 2 };
+}
+fn binary(tag: &Bytes, op: Int, left: Decoded, right: Decoded, target: Bool, cap: Int) -> Decoded {
+    let out: Bytes = bytes(cap);
+    Buffers.append(&mut out,"("); Buffers.append(&mut out,tag);
+    if !target { Buffers.append(&mut out,".binary ."); } else {
+        if op <= 3 { Buffers.append(&mut out,".arithmetic ."); } else {
+            if op == 10 || op == 11 { Buffers.append(&mut out,".shortCircuit ."); } else { Buffers.append(&mut out,".comparison ."); }
+        }
+    }
+    Buffers.append(&mut out,&op_name(op)); Buffers.append(&mut out," "); Buffers.append(&mut out,&left.lean);
+    Buffers.append(&mut out," "); Buffers.append(&mut out,&right.lean); Buffers.append(&mut out,")");
+    return Decoded { lean: out, kind: 1, boolean: op > 3 };
+}
+fn event(work: &mut Seq[Event], kind: Int, op: Int, index: Int, count: Int, start: Int) -> Int {
+    return append_to[Event](&mut work, Event { kind: kind, op: op, index: index, count: count, start: start });
+}
+fn decode_index(text: &Bytes, cursor: &mut Cursor, prefix: &Bytes, types: &Seq[Bool], row_len: Int, function_body: Bool, cap: Int) -> Result[Decoded,Bytes] {
+    if !consume(text,&mut cursor,prefix) { return err[Decoded,Bytes]("missing Rust scalar slot prefix"); } else {}
+    let index: Int = 0;
+    match decimal(text,&mut cursor,false) { Result.Ok(n) => { index = n; }, Result.Err(e) => { return err[Decoded,Bytes](e); } }
+    if !equal(prefix,"a") { if !consume(text,&mut cursor,"]") { return err[Decoded,Bytes]("unterminated emitted slot"); } else {} } else {}
+    let absolute: Int = index;
+    if equal(prefix,"args[") { absolute = row_len + index; } else {}
+    if absolute < 0 || absolute >= length(types) { return err[Decoded,Bytes]("Rust scalar slot outside declared environment"); } else {}
+    if function_body && !equal(prefix,"a") { return err[Decoded,Bytes]("row slot inside pure function"); } else {}
+    return ok[Decoded,Bytes](slot("ScalarLowering.RustExpr",absolute,at(types,absolute),cap));
+}
+
+// Event kinds: 1=parse expression, 2=expect delimiter, 3=unary reduce,
+// 4=infix continuation, 5=binary reduce, 6=conditional reduce,
+// 7=call reduce, 8=match begin, 9=match arm/terminator,
+// 10=store arm, 11=boolean-slot decode.
+pub fn decode_target(text: &Bytes, types: &Seq[Bool], row_len: Int, result_boolean: Bool, signatures: &Seq[Signature], function_body: Bool) -> Result[Decoded,Bytes] {
+    let cap: Int = length(text) * 32 + 512;
+    let inner: Bytes = bytes(length(text));
+    if result_boolean {
+        if length(text) < 11 || !Buffers.range_equal(text,0,2,"((",0,2) || !Buffers.range_equal(text,length(text)-9,9,") as i64)",0,9) {
+            return err[Decoded,Bytes]("missing Boolean-to-i64 assignment encoding");
+        } else {}
+        Buffers.append_range(&mut inner,text,2,length(text)-11);
+    } else { Buffers.append(&mut inner,text); }
+    let cursor: Cursor = Cursor { position: 0 };
+    let work: Seq[Event] = seq[Event](length(inner)*5+32);
+    let values: Seq[Decoded] = seq[Decoded](length(inner)+16);
+    let arms: Seq[Decoded] = seq[Decoded](length(inner)+16);
+    event(&mut work,1,0,0,0,0);
+    loop length(inner)*8+64 {
+        if length(work) == 0 { break; } else {}
+        let current: Event = pop[Event](&mut work);
+        if current.kind == 1 {
+            if consume(&inner,&mut cursor,"std::ops::Neg::neg(") {
+                event(&mut work,3,1,0,0,0); event(&mut work,2,0,0,0,0); event(&mut work,1,0,0,0,0);
+            } else {
+                let arith: Int = 0;
+                if consume(&inner,&mut cursor,"std::ops::Add::add(") { arith = 1; } else {
+                    if consume(&inner,&mut cursor,"std::ops::Sub::sub(") { arith = 2; } else {
+                        if consume(&inner,&mut cursor,"std::ops::Mul::mul(") { arith = 3; } else {}
+                    }
+                }
+                if arith != 0 {
+                    event(&mut work,5,arith,0,0,0); event(&mut work,2,0,0,0,0); event(&mut work,1,0,0,0,0);
+                    event(&mut work,2,1,0,0,0); event(&mut work,1,0,0,0,0);
+                } else {
+                    if function_body && starts(&inner,&cursor,"result") {
+                        cursor.position = cursor.position + 6;
+                        if length(types) == 0 { return err[Decoded,Bytes]("missing function result slot"); } else {}
+                        append_to[Decoded](&mut values,slot("ScalarLowering.RustExpr",length(types)-1,at(types,length(types)-1),cap));
+                    } else {
+                        if function_body && starts(&inner,&cursor,"a") {
+                            match decode_index(&inner,&mut cursor,"a",types,row_len,true,cap) { Result.Ok(v) => { append_to[Decoded](&mut values,v); }, Result.Err(e) => { return err[Decoded,Bytes](e); } }
+                        } else {
+                            if starts(&inner,&cursor,"f") && cursor.position + 1 < length(inner) && get(&inner,cursor.position+1) >= 48 && get(&inner,cursor.position+1) <= 57 {
+                                cursor.position = cursor.position + 1;
+                                let index: Int = 0;
+                                match decimal(&inner,&mut cursor,false) { Result.Ok(n) => { index = n; }, Result.Err(e) => { return err[Decoded,Bytes](e); } }
+                                if index < 0 || index >= length(signatures) || !consume(&inner,&mut cursor,"(") { return err[Decoded,Bytes]("unknown emitted Rust function"); } else {}
+                                event(&mut work,7,index,length(at(signatures,index).params),0,0);
+                                event(&mut work,2,2,0,0,0);
+                                for j in 0..length(at(signatures,index).params) {
+                                    let k: Int = length(at(signatures,index).params)-j-1;
+                                    if at(at(signatures,index).params,k) { event(&mut work,2,3,k,0,0); } else {}
+                                    event(&mut work,1,0,0,0,0);
+                                    if at(at(signatures,index).params,k) { event(&mut work,2,4,k,0,0); } else {}
+                                    if k != 0 { event(&mut work,2,1,k,0,0); } else {}
+                                }
+                            } else {
+                                if !function_body && starts(&inner,&cursor,"row[") {
+                                    match decode_index(&inner,&mut cursor,"row[",types,row_len,false,cap) { Result.Ok(v) => { append_to[Decoded](&mut values,v); }, Result.Err(e) => { return err[Decoded,Bytes](e); } }
+                                } else {
+                                    if !function_body && starts(&inner,&cursor,"args[") {
+                                        match decode_index(&inner,&mut cursor,"args[",types,row_len,false,cap) { Result.Ok(v) => { append_to[Decoded](&mut values,v); }, Result.Err(e) => { return err[Decoded,Bytes](e); } }
+                                    } else {
+                                        if consume(&inner,&mut cursor,"true") { append_to[Decoded](&mut values,bool_scalar("ScalarLowering.RustExpr",true,cap)); } else {
+                                            if consume(&inner,&mut cursor,"false") { append_to[Decoded](&mut values,bool_scalar("ScalarLowering.RustExpr",false,cap)); } else {
+                                                if cursor.position < length(inner) && get(&inner,cursor.position) >= 48 && get(&inner,cursor.position) <= 57 {
+                                                    let ordinal: Int = 0;
+                                                    match decimal(&inner,&mut cursor,false) { Result.Ok(n) => { ordinal = n; }, Result.Err(e) => { return err[Decoded,Bytes](e); } }
+                                                    if !consume(&inner,&mut cursor,"i64") { return err[Decoded,Bytes]("invalid emitted enum constructor"); } else {}
+                                                    append_to[Decoded](&mut values,scalar("ScalarLowering.RustExpr","enumCase",ordinal,cap));
+                                                } else {
+                                                    if !consume(&inner,&mut cursor,"(") { return err[Decoded,Bytes]("unsupported emitted Rust expression"); } else {}
+                                                    if consume(&inner,&mut cursor,"match ") {
+                                                        event(&mut work,8,0,0,0,length(arms)); event(&mut work,1,0,0,0,0);
+                                                    } else {
+                                                        if consume(&inner,&mut cursor,"if ") {
+                                                            event(&mut work,6,0,0,0,0);
+                                                            event(&mut work,2,5,0,0,0); event(&mut work,1,0,0,0,0);
+                                                            event(&mut work,2,6,0,0,0); event(&mut work,1,0,0,0,0);
+                                                            event(&mut work,2,7,0,0,0); event(&mut work,1,0,0,0,0);
+                                                        } else {
+                                                            if consume(&inner,&mut cursor,"!") {
+                                                                event(&mut work,3,2,0,0,0); event(&mut work,2,0,0,0,0); event(&mut work,1,0,0,0,0);
+                                                            } else {
+                                                                let integer_pos: Int = cursor.position;
+                                                                match decimal(&inner,&mut cursor,true) {
+                                                                    Result.Ok(n) => {
+                                                                        if consume(&inner,&mut cursor,"i64)") {
+                                                                            append_to[Decoded](&mut values,scalar("ScalarLowering.RustExpr","int",n,cap));
+                                                                        } else { cursor.position = integer_pos; event(&mut work,4,0,0,0,0); event(&mut work,1,0,0,0,0); }
+                                                                    },
+                                                                    Result.Err(e) => { cursor.position = integer_pos; event(&mut work,4,0,0,0,0); event(&mut work,1,0,0,0,0); }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if current.kind == 2 {
+                let literal: Bytes = " )";
+                if current.op == 0 { literal = ")"; } else {}
+                if current.op == 1 { literal = ", "; } else {}
+                if current.op == 2 { literal = ")"; } else {}
+                if current.op == 3 { literal = ") as i64)"; } else {}
+                if current.op == 4 { literal = "(("; } else {}
+                if current.op == 5 { literal = " })"; } else {}
+                if current.op == 6 { literal = " } else { "; } else {}
+                if current.op == 7 { literal = " { "; } else {}
+                if current.op == 8 { literal = ","; } else {}
+                if !consume(&inner,&mut cursor,&literal) { return err[Decoded,Bytes]("unexpected emitted scalar Rust delimiter"); } else {}
+            } else {
+                if current.kind == 3 {
+                    if length(values) < 1 { return err[Decoded,Bytes]("missing unary operand"); } else {}
+                    let argument: Decoded = pop[Decoded](&mut values);
+                    append_to[Decoded](&mut values,unary("ScalarLowering.RustExpr",current.op,argument,cap));
+                } else {
+                    if current.kind == 4 {
+                        if consume(&inner,&mut cursor," != 0)") {
+                            if length(values) < 1 { return err[Decoded,Bytes]("missing Boolean slot"); } else {}
+                            if !at(values,length(values)-1).boolean || (at(values,length(values)-1).kind != 2 && at(values,length(values)-1).kind != 3) { return err[Decoded,Bytes]("Rust boolean decode on non-Boolean expression"); } else {}
+                        } else {
+                            let op: Int = 0;
+                            if consume(&inner,&mut cursor," <= ") { op = 5; } else {}
+                            if op == 0 && consume(&inner,&mut cursor," >= ") { op = 7; } else {}
+                            if op == 0 && consume(&inner,&mut cursor," == ") { op = 8; } else {}
+                            if op == 0 && consume(&inner,&mut cursor," != ") { op = 9; } else {}
+                            if op == 0 && consume(&inner,&mut cursor," && ") { op = 10; } else {}
+                            if op == 0 && consume(&inner,&mut cursor," || ") { op = 11; } else {}
+                            if op == 0 && consume(&inner,&mut cursor," < ") { op = 4; } else {}
+                            if op == 0 && consume(&inner,&mut cursor," > ") { op = 6; } else {}
+                            if op == 0 { return err[Decoded,Bytes]("unsupported emitted Rust binary operator"); } else {}
+                            event(&mut work,5,op,0,0,0); event(&mut work,2,0,0,0,0); event(&mut work,1,0,0,0,0);
+                        }
+                    } else {
+                        if current.kind == 5 {
+                            if length(values) < 2 { return err[Decoded,Bytes]("missing binary operands"); } else {}
+                            let right: Decoded = pop[Decoded](&mut values);
+                            let left: Decoded = pop[Decoded](&mut values);
+                            append_to[Decoded](&mut values,binary("ScalarLowering.RustExpr",current.op,left,right,true,cap));
+                        } else {
+                            if current.kind == 6 {
+                                if length(values) < 3 { return err[Decoded,Bytes]("missing conditional branch"); } else {}
+                                let no: Decoded = pop[Decoded](&mut values);
+                                let yes: Decoded = pop[Decoded](&mut values);
+                                let cond: Decoded = pop[Decoded](&mut values);
+                                let out: Bytes = bytes(cap);
+                                Buffers.append(&mut out,"(ScalarLowering.RustExpr.ite "); Buffers.append(&mut out,&cond.lean); Buffers.append(&mut out," "); Buffers.append(&mut out,&yes.lean); Buffers.append(&mut out," "); Buffers.append(&mut out,&no.lean); Buffers.append(&mut out,")");
+                                append_to[Decoded](&mut values,Decoded { lean: out, kind: 1, boolean: yes.boolean });
+                            } else {
+                                if current.kind == 7 {
+                                    if length(values) < current.index { return err[Decoded,Bytes]("missing function arguments"); } else {}
+                                    let args: Seq[Decoded] = seq[Decoded](current.index);
+                                    for j in 0..current.index { append_to[Decoded](&mut args,Decoded { lean: bytes(0), kind: 0, boolean: false }); }
+                                    for j in 0..current.index { set_at[Decoded](&mut args,current.index-j-1,pop[Decoded](&mut values)); }
+                                    let out: Bytes = bytes(cap);
+                                    Buffers.append(&mut out,"(ScalarLowering.RustExpr.call "); num(&mut out,current.op); Buffers.append(&mut out," [");
+                                    for j in 0..current.index { if j != 0 { Buffers.append(&mut out,", "); } else {} Buffers.append(&mut out,&at(args,j).lean); }
+                                    Buffers.append(&mut out,"])");
+                                    append_to[Decoded](&mut values,Decoded { lean: out, kind: 3, boolean: at(signatures,current.op).result_boolean });
+                                } else {
+                                    if current.kind == 8 {
+                                        if !consume(&inner,&mut cursor," {") { return err[Decoded,Bytes]("malformed emitted enum match"); } else {}
+                                        event(&mut work,9,0,0,0,current.start);
+                                    } else {
+                                        if current.kind == 9 {
+                                            if consume(&inner,&mut cursor," _ => unreachable!(\"validated exhaustive match\"), })") {
+                                                if length(values) < 1 || length(arms) <= current.start { return err[Decoded,Bytes]("empty emitted enum match"); } else {}
+                                                let scrutinee: Decoded = pop[Decoded](&mut values);
+                                                let out: Bytes = bytes(cap);
+                                                Buffers.append(&mut out,"(ScalarLowering.RustExpr.enumMatch "); num(&mut out,length(arms)-current.start);
+                                                Buffers.append(&mut out," "); Buffers.append(&mut out,&scrutinee.lean); Buffers.append(&mut out," [");
+                                                for offset in 0..length(arms)-current.start {
+                                                    let j: Int = current.start+offset;
+                                                    if j > current.start { Buffers.append(&mut out,", "); } else {}
+                                                    Buffers.append(&mut out,&at(arms,j).lean);
+                                                }
+                                                Buffers.append(&mut out,"])");
+                                                let arm_boolean: Bool = at(arms,current.start).boolean;
+                                                truncate[Decoded](&mut arms,current.start);
+                                                append_to[Decoded](&mut values,Decoded { lean: out, kind: 1, boolean: arm_boolean });
+                                            } else {
+                                                if !consume(&inner,&mut cursor," ") { return err[Decoded,Bytes]("missing emitted enum arm"); } else {}
+                                                let ordinal: Int = 0;
+                                                match decimal(&inner,&mut cursor,false) { Result.Ok(n) => { ordinal = n; }, Result.Err(e) => { return err[Decoded,Bytes](e); } }
+                                                if !consume(&inner,&mut cursor,"i64 => ") { return err[Decoded,Bytes]("invalid emitted enum arm"); } else {}
+                                                event(&mut work,9,0,0,0,current.start); event(&mut work,10,ordinal,0,0,0); event(&mut work,2,8,0,0,0); event(&mut work,1,0,0,0,0);
+                                            }
+                                        } else {
+                                            if current.kind == 10 {
+                                                if length(values) < 2 { return err[Decoded,Bytes]("missing emitted enum arm body"); } else {}
+                                                let value: Decoded = pop[Decoded](&mut values);
+                                                let pair: Bytes = bytes(cap);
+                                                Buffers.append(&mut pair,"("); num(&mut pair,current.op); Buffers.append(&mut pair,", "); Buffers.append(&mut pair,&value.lean); Buffers.append(&mut pair,")");
+                                                append_to[Decoded](&mut arms,Decoded { lean: pair, kind: 1, boolean: value.boolean });
+                                            } else { return err[Decoded,Bytes]("unknown target decode event"); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if length(work) != 0 || cursor.position != length(inner) || length(values) != 1 { return err[Decoded,Bytes]("trailing or incomplete emitted Rust expression"); } else {}
+    return ok[Decoded,Bytes](pop[Decoded](&mut values));
+}
+
+pub fn attach_source(emitted: &Bytes, source: &Bytes, cap: Int) -> Bytes {
+    let out: Bytes = bytes(cap);
+    Buffers.append(&mut out,emitted);
+    Buffers.append(&mut out,"const _RAL_CERTIFIED_SOURCE: &str = ");
+    quote(&mut out,source);
+    Buffers.append(&mut out,";\n");
+    return out;
+}
+fn hex(out: &mut Bytes, input: &Bytes) -> Int {
+    for i in 0..length(input) {
+        let n: Int = get(input,i);
+        let hi: Int = n / 16;
+        let lo: Int = n % 16;
+        if hi < 10 { push_to(&mut out,48+hi); } else { push_to(&mut out,87+hi); }
+        if lo < 10 { push_to(&mut out,48+lo); } else { push_to(&mut out,87+lo); }
+    }
+    return length(out);
+}
+
+pub record NamedSlot { name: Bytes; index: Int; boolean: Bool; }
+fn equal_span(program: &Ast.Program, first: &Ast.Span, second: &Ast.Span) -> Bool {
+    let a: Bytes = Ast.text(program,first,first.length);
+    let b: Bytes = Ast.text(program,second,second.length);
+    return equal(&a,&b);
+}
+fn source_case(program: &Ast.Program, ty: &Ast.Span, case_name: &Ast.Span) -> Result[Int,Bytes] {
+    for i in 0..length(program.types) {
+        if equal_span(program,ty,&at(program.types,i).name) {
+            match at(program.types,i).shape {
+                Ast.TypeShape.Enum(cases) => {
+                    for j in 0..length(cases) {
+                        if equal_span(program,case_name,&at(cases,j)) { return ok[Int,Bytes](j); } else {}
+                    }
+                    return err[Int,Bytes]("unknown source enum case");
+                },
+                Ast.TypeShape.Range(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Decimal(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.BigInt(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Text(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Bytes(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Secret(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Option(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Result(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Record(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Collection(x) => { return err[Int,Bytes]("non-enum source constructor"); },
+                Ast.TypeShape.Variant(x) => { return err[Int,Bytes]("non-enum source constructor"); }
+            }
+        } else {}
+    }
+    return err[Int,Bytes]("unknown source enum type");
+}
+fn source_function(program: &Ast.Program, name: &Ast.Span) -> Int {
+    for i in 0..length(program.functions) {
+        if equal_span(program,name,&at(program.functions,i).name) { return i; } else {}
+    }
+    return -1;
+}
+fn copy_decoded(value: &Decoded, cap: Int) -> Decoded {
+    let out: Bytes = bytes(cap);
+    Buffers.append(&mut out,&value.lean);
+    return Decoded { lean: out, kind: value.kind, boolean: value.boolean };
+}
+fn source_child(nodes: &Seq[Decoded], id: &Ast.ExprId, parent: Int, out: &mut Bytes) -> Int {
+    if id.index < 0 || id.index >= parent || length(&at(nodes,id.index).lean) == 0 { return fail[Int]("invalid scalar arena child"); } else {}
+    return Buffers.append(&mut out,&at(nodes,id.index).lean);
+}
+pub fn source_expression(program: &Ast.Program, root: &Ast.ExprId, slots: &Seq[NamedSlot], cap: Int) -> Result[Decoded,Bytes] {
+    if root.index < 0 || root.index >= length(program.exprs) { return err[Decoded,Bytes]("source expression outside arena"); } else {}
+    let work: Seq[Int] = seq[Int](length(program.exprs)*4+1);
+    let marked: Seq[Bool] = seq[Bool](length(program.exprs));
+    let nodes: Seq[Decoded] = seq[Decoded](length(program.exprs));
+    for i in 0..length(program.exprs) {
+        append_to[Bool](&mut marked,false);
+        append_to[Decoded](&mut nodes,Decoded { lean: bytes(0), kind: 0, boolean: false });
+    }
+    append_to[Int](&mut work,root.index);
+    let cursor: Int = 0;
+    for i in 0..length(program.exprs)*4+1 {
+        if cursor == length(work) { break; } else {}
+        let id: Int = at(work,cursor);
+        cursor = cursor + 1;
+        if id < 0 || id >= length(program.exprs) { return err[Decoded,Bytes]("source expression arena edge outside program"); } else {}
+        if !at(marked,id) {
+            set_at[Bool](&mut marked,id,true);
+            match at(program.exprs,id).kind {
+                Ast.ExprKind.Negative(x) => { append_to[Int](&mut work,x.index); },
+                Ast.ExprKind.Not(x) => { append_to[Int](&mut work,x.index); },
+                Ast.ExprKind.Binary(x) => { append_to[Int](&mut work,x.left.index); append_to[Int](&mut work,x.right.index); },
+                Ast.ExprKind.If(x) => { append_to[Int](&mut work,x.condition.index); append_to[Int](&mut work,x.yes.index); append_to[Int](&mut work,x.no.index); },
+                Ast.ExprKind.Call(x) => { for j in 0..length(x.args) { append_to[Int](&mut work,at(x.args,j).index); } },
+                Ast.ExprKind.Match(x) => { append_to[Int](&mut work,x.value.index); for j in 0..length(x.arms) { append_to[Int](&mut work,at(x.arms,j).value.index); } },
+                Ast.ExprKind.Integer(x) => {}, Ast.ExprKind.Boolean(x) => {}, Ast.ExprKind.Variable(x) => {},
+                Ast.ExprKind.Member(x) => {}, Ast.ExprKind.Construct(x) => {},
+                Ast.ExprKind.Record(x) => {}, Ast.ExprKind.Convert(x) => {}, Ast.ExprKind.Narrow(x) => {},
+                Ast.ExprKind.Decimal(x) => {}, Ast.ExprKind.BigInt(x) => {}, Ast.ExprKind.Rescale(x) => {},
+                Ast.ExprKind.Round(x) => {}, Ast.ExprKind.Multiply(x) => {}, Ast.ExprKind.Divide(x) => {},
+                Ast.ExprKind.Text(x) => {}, Ast.ExprKind.BytesLiteral(x) => {},
+                Ast.ExprKind.Collection(x) => {}, Ast.ExprKind.CollectionOp(x) => {}, Ast.ExprKind.Length(x) => {}
+            }
+        } else {}
+    }
+    if cursor != length(work) { return err[Decoded,Bytes]("source expression worklist exhausted"); } else {}
+    for id in 0..root.index+1 {
+        if at(marked,id) {
+            let out: Bytes = bytes(cap);
+            let boolean: Bool = false;
+            match at(program.exprs,id).kind {
+                Ast.ExprKind.Integer(n) => { set_at[Decoded](&mut nodes,id,scalar("ScalarLowering.SourceExpr","int",n,cap)); continue; },
+                Ast.ExprKind.Boolean(b) => { set_at[Decoded](&mut nodes,id,bool_scalar("ScalarLowering.SourceExpr",b,cap)); continue; },
+                Ast.ExprKind.Variable(v) => {
+                    let text: Bytes = Ast.text(program,&v.name,v.name.length);
+                    let found: Bool = false;
+                    for j in 0..length(slots) {
+                        if equal(&text,&at(slots,j).name) {
+                            set_at[Decoded](&mut nodes,id,slot("ScalarLowering.SourceExpr",at(slots,j).index,at(slots,j).boolean,cap));
+                            found = true;
+                            break;
+                        } else {}
+                    }
+                    if !found { return err[Decoded,Bytes]("unbound source scalar slot"); } else {}
+                    continue;
+                },
+                Ast.ExprKind.Construct(v) => {
+                    match v.payload { Option.Some(x) => { return err[Decoded,Bytes]("scalar certificate excludes variant payloads"); }, Option.None => {} }
+                    match source_case(program,&v.ty,&v.case_name) {
+                        Result.Ok(n) => { set_at[Decoded](&mut nodes,id,scalar("ScalarLowering.SourceExpr","enumCase",n,cap)); continue; },
+                        Result.Err(e) => { return err[Decoded,Bytes](e); }
+                    }
+                },
+                Ast.ExprKind.Member(v) => {
+                    if v.value.index < 0 || v.value.index >= id { return err[Decoded,Bytes]("non-enum source member"); } else {}
+                    match at(program.exprs,v.value.index).kind {
+                        Ast.ExprKind.Variable(receiver) => {
+                            match source_case(program,&receiver.name,&v.field) {
+                                Result.Ok(n) => { set_at[Decoded](&mut nodes,id,scalar("ScalarLowering.SourceExpr","enumCase",n,cap)); continue; },
+                                Result.Err(e) => { return err[Decoded,Bytes](e); }
+                            }
+                        },
+                        Ast.ExprKind.Integer(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Boolean(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Construct(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Negative(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Not(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Record(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Member(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Convert(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Narrow(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Decimal(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.BigInt(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Rescale(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Round(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Multiply(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Divide(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Text(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.BytesLiteral(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Collection(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.CollectionOp(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Length(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Binary(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Call(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.If(x) => { return err[Decoded,Bytes]("non-enum source member"); },
+                        Ast.ExprKind.Match(x) => { return err[Decoded,Bytes]("non-enum source member"); }
+                    }
+                },
+                Ast.ExprKind.Negative(x) => {
+                    let inner: Decoded = copy_decoded(&at(nodes,x.index),cap);
+                    set_at[Decoded](&mut nodes,id,unary("ScalarLowering.SourceExpr",1,inner,cap));
+                    continue;
+                },
+                Ast.ExprKind.Not(x) => {
+                    let inner: Decoded = copy_decoded(&at(nodes,x.index),cap);
+                    set_at[Decoded](&mut nodes,id,unary("ScalarLowering.SourceExpr",2,inner,cap));
+                    continue;
+                },
+                Ast.ExprKind.Binary(x) => {
+                    let left: Decoded = copy_decoded(&at(nodes,x.left.index),cap);
+                    let right: Decoded = copy_decoded(&at(nodes,x.right.index),cap);
+                    set_at[Decoded](&mut nodes,id,binary("ScalarLowering.SourceExpr",x.op,left,right,false,cap));
+                    continue;
+                },
+                Ast.ExprKind.If(x) => {
+                    Buffers.append(&mut out,"(ScalarLowering.SourceExpr.ite ");
+                    source_child(&nodes,&x.condition,id,&mut out); Buffers.append(&mut out," ");
+                    source_child(&nodes,&x.yes,id,&mut out); Buffers.append(&mut out," ");
+                    source_child(&nodes,&x.no,id,&mut out); Buffers.append(&mut out,")");
+                    boolean = at(nodes,x.yes.index).boolean;
+                },
+                Ast.ExprKind.Call(x) => {
+                    let index: Int = source_function(program,&x.name);
+                    if index < 0 { return err[Decoded,Bytes]("unknown scalar source function"); } else {}
+                    Buffers.append(&mut out,"(ScalarLowering.SourceExpr.call "); num(&mut out,index); Buffers.append(&mut out," [");
+                    for j in 0..length(x.args) {
+                        if j > 0 { Buffers.append(&mut out,", "); } else {}
+                        source_child(&nodes,&at(x.args,j),id,&mut out);
+                    }
+                    Buffers.append(&mut out,"])");
+                    boolean = equal(&Ast.text(program,&at(program.functions,index).result,at(program.functions,index).result.length),"Bool");
+                },
+                Ast.ExprKind.Match(x) => {
+                    if length(x.arms) == 0 { return err[Decoded,Bytes]("empty source enum match"); } else {}
+                    let size: Int = 0;
+                    for j in 0..length(program.types) {
+                        if equal_span(program,&at(x.arms,0).ty,&at(program.types,j).name) {
+                            match at(program.types,j).shape {
+                                Ast.TypeShape.Enum(cases) => { size = length(cases); },
+                                Ast.TypeShape.Range(v) => {}, Ast.TypeShape.Decimal(v) => {}, Ast.TypeShape.BigInt(v) => {},
+                                Ast.TypeShape.Text(v) => {}, Ast.TypeShape.Bytes(v) => {}, Ast.TypeShape.Secret(v) => {},
+                                Ast.TypeShape.Option(v) => {}, Ast.TypeShape.Result(v) => {}, Ast.TypeShape.Record(v) => {},
+                                Ast.TypeShape.Collection(v) => {}, Ast.TypeShape.Variant(v) => {}
+                            }
+                        } else {}
+                    }
+                    if size == 0 || size != length(x.arms) { return err[Decoded,Bytes]("source enum match is not exhaustive"); } else {}
+                    let seen: Seq[Bool] = seq[Bool](size);
+                    for j in 0..size { append_to[Bool](&mut seen,false); }
+                    Buffers.append(&mut out,"(ScalarLowering.SourceExpr.enumMatch "); num(&mut out,size);
+                    Buffers.append(&mut out," "); source_child(&nodes,&x.value,id,&mut out); Buffers.append(&mut out," [");
+                    for j in 0..length(x.arms) {
+                        if !equal_span(program,&at(x.arms,j).ty,&at(x.arms,0).ty) { return err[Decoded,Bytes]("source enum match wrong nominal type"); } else {}
+                        match at(x.arms,j).binding { Option.Some(v) => { return err[Decoded,Bytes]("payload binding in closed enum match"); }, Option.None => {} }
+                        let ordinal: Int = 0;
+                        match source_case(program,&at(x.arms,j).ty,&at(x.arms,j).case_name) {
+                            Result.Ok(n) => { ordinal = n; }, Result.Err(e) => { return err[Decoded,Bytes](e); }
+                        }
+                        if at(seen,ordinal) { return err[Decoded,Bytes]("duplicate source enum arm"); } else {}
+                        set_at[Bool](&mut seen,ordinal,true);
+                        if j > 0 { Buffers.append(&mut out,", "); } else {}
+                        Buffers.append(&mut out,"("); num(&mut out,ordinal); Buffers.append(&mut out,", ");
+                        source_child(&nodes,&at(x.arms,j).value,id,&mut out); Buffers.append(&mut out,")");
+                    }
+                    Buffers.append(&mut out,"])");
+                    boolean = at(nodes,at(x.arms,0).value.index).boolean;
+                },
+                Ast.ExprKind.Record(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Convert(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Narrow(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Decimal(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.BigInt(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Rescale(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Round(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Multiply(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Divide(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Text(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.BytesLiteral(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Collection(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.CollectionOp(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); },
+                Ast.ExprKind.Length(x) => { return err[Decoded,Bytes]("source expression outside scalar certificate"); }
+            }
+            set_at[Decoded](&mut nodes,id,Decoded { lean: out, kind: 1, boolean: boolean });
+        } else {}
+    }
+    return ok[Decoded,Bytes](copy_decoded(&at(nodes,root.index),cap));
+}
+
+fn locate(text: &Bytes, needle: &Bytes, start: Int) -> Int {
+    if start < 0 || length(needle) > length(text) - start { return -1; } else {}
+    for i in 0..length(text)-start-length(needle)+1 {
+        if Buffers.range_equal(text,start+i,length(needle),needle,0,length(needle)) { return start+i; } else {}
+    }
+    return -1;
+}
+fn line_at(text: &Bytes, cursor: &mut Cursor) -> Result[Bytes,Bytes] {
+    if cursor.position >= length(text) { return err[Bytes,Bytes]("missing emitted scalar callback line"); } else {}
+    let end: Int = cursor.position;
+    for i in 0..length(text)-cursor.position {
+        if get(text,cursor.position+i) == 10 { end = cursor.position+i; break; } else {}
+    }
+    if end == cursor.position { return err[Bytes,Bytes]("missing emitted scalar line ending"); } else {}
+    let result: Bytes = slice(text,cursor.position,end-cursor.position,end-cursor.position);
+    cursor.position = end+1;
+    return ok[Bytes,Bytes](result);
+}
+fn from_line(line: &Bytes, prefix: &Bytes, suffix: &Bytes) -> Result[Bytes,Bytes] {
+    if length(line) < length(prefix)+length(suffix) || !Buffers.range_equal(line,0,length(prefix),prefix,0,length(prefix)) || !Buffers.range_equal(line,length(line)-length(suffix),length(suffix),suffix,0,length(suffix)) {
+        return err[Bytes,Bytes]("unexpected emitted scalar callback line");
+    } else {}
+    return ok[Bytes,Bytes](slice(line,length(prefix),length(line)-length(prefix)-length(suffix),length(line)));
+}
+fn guard_line(line: &Bytes, ending: &Bytes, label: &Bytes) -> Result[Bytes,Bytes] {
+    let separator: Bytes = bytes(length(ending)+5);
+    Buffers.append(&mut separator,") { "); Buffers.append(&mut separator,ending); Buffers.append(&mut separator,"(");
+    let split: Int = locate(line,&separator,0);
+    if split < 0 || !Buffers.range_equal(line,0,7,"  if !(",0,7) { return err[Bytes,Bytes]("malformed emitted scalar guard"); } else {}
+    let emitted_label: Bytes = slice(line,split+length(separator),length(line)-split-length(separator),length(line));
+    let expected: Bytes = bytes(length(label)*4+8);
+    quote(&mut expected,label); Buffers.append(&mut expected,"); }");
+    if !equal(&emitted_label,&expected) { return err[Bytes,Bytes]("emitted scalar failure label differs from source"); } else {}
+    return ok[Bytes,Bytes](slice(line,7,split-7,split));
+}
+fn printable(text: &Bytes) -> Bool {
+    for i in 0..length(text) {
+        let byte: Int = get(text,i);
+        if byte < 32 || byte > 126 { return false; } else {}
+    }
+    return true;
+}
+fn add_slot(slots: &mut Seq[NamedSlot], name: Bytes, index: Int, boolean: Bool) -> Int {
+    return append_to[NamedSlot](&mut slots,NamedSlot { name: name, index: index, boolean: boolean });
+}
+fn read_target(text: &Bytes, types: &Seq[Bool], row_len: Int, result_boolean: Bool, signatures: &Seq[Signature], function_body: Bool) -> Result[Decoded,Bytes] {
+    return decode_target(text,types,row_len,result_boolean,signatures,function_body);
+}
+fn next_line(text: &Bytes, cursor: &mut Cursor) -> Result[Bytes,Bytes] { return line_at(text,&mut cursor); }
+fn append_source(program: &Ast.Program, id: &Ast.ExprId, slots: &Seq[NamedSlot], cap: Int, out: &mut Bytes) -> Result[Int,Bytes] {
+    match source_expression(program,id,slots,cap) {
+        Result.Ok(value) => { Buffers.append(&mut out,&value.lean); return ok[Int,Bytes](length(out)); },
+        Result.Err(reason) => { return err[Int,Bytes](reason); }
+    }
+}
+fn append_target(text: &Bytes, types: &Seq[Bool], row_len: Int, result_boolean: Bool, signatures: &Seq[Signature], function_body: Bool, out: &mut Bytes) -> Result[Int,Bytes] {
+    match read_target(text,types,row_len,result_boolean,signatures,function_body) {
+        Result.Ok(value) => { Buffers.append(&mut out,&value.lean); return ok[Int,Bytes](length(out)); },
+        Result.Err(reason) => { return err[Int,Bytes](reason); }
+    }
+}
+
+// Scan a source expression's reachable arena edges for pure-function calls.
+// Only these edges (including contracts) participate in cycle rejection.
+fn add_calls(program: &Ast.Program, root: &Ast.ExprId, calls: &mut Seq[Int]) -> Result[Int,Bytes] {
+    if root.index < 0 || root.index >= length(program.exprs) { return err[Int,Bytes]("invalid function body arena index"); } else {}
+    let work: Seq[Int] = seq[Int](length(program.exprs)*4+1);
+    let visited: Seq[Bool] = seq[Bool](length(program.exprs));
+    for j in 0..length(program.exprs) { append_to[Bool](&mut visited,false); }
+    append_to[Int](&mut work,root.index);
+    let position: Int = 0;
+    for budget in 0..length(program.exprs)*4+1 {
+        if position == length(work) { break; } else {}
+        let index: Int = at(work,position);
+        position = position+1;
+        if index < 0 || index >= length(program.exprs) { return err[Int,Bytes]("function call arena edge outside program"); } else {}
+        if !at(visited,index) {
+            set_at[Bool](&mut visited,index,true);
+            match at(program.exprs,index).kind {
+                Ast.ExprKind.Call(x) => {
+                    let callee: Int = source_function(program,&x.name);
+                    if callee < 0 { return err[Int,Bytes]("unknown scalar source function"); } else {}
+                    append_to[Int](&mut calls,callee);
+                    for j in 0..length(x.args) { append_to[Int](&mut work,at(x.args,j).index); }
+                },
+                Ast.ExprKind.Negative(x) => { append_to[Int](&mut work,x.index); },
+                Ast.ExprKind.Not(x) => { append_to[Int](&mut work,x.index); },
+                Ast.ExprKind.Binary(x) => { append_to[Int](&mut work,x.left.index); append_to[Int](&mut work,x.right.index); },
+                Ast.ExprKind.If(x) => { append_to[Int](&mut work,x.condition.index); append_to[Int](&mut work,x.yes.index); append_to[Int](&mut work,x.no.index); },
+                Ast.ExprKind.Match(x) => { append_to[Int](&mut work,x.value.index); for j in 0..length(x.arms) { append_to[Int](&mut work,at(x.arms,j).value.index); } },
+                Ast.ExprKind.Integer(x) => {}, Ast.ExprKind.Boolean(x) => {}, Ast.ExprKind.Variable(x) => {},
+                Ast.ExprKind.Construct(x) => {}, Ast.ExprKind.Member(x) => {},
+                Ast.ExprKind.Record(x) => {}, Ast.ExprKind.Convert(x) => {}, Ast.ExprKind.Narrow(x) => {},
+                Ast.ExprKind.Decimal(x) => {}, Ast.ExprKind.BigInt(x) => {}, Ast.ExprKind.Rescale(x) => {},
+                Ast.ExprKind.Round(x) => {}, Ast.ExprKind.Multiply(x) => {}, Ast.ExprKind.Divide(x) => {},
+                Ast.ExprKind.Text(x) => {}, Ast.ExprKind.BytesLiteral(x) => {}, Ast.ExprKind.Collection(x) => {},
+                Ast.ExprKind.CollectionOp(x) => {}, Ast.ExprKind.Length(x) => {}
+            }
+        } else {}
+    }
+    if position != length(work) { return err[Int,Bytes]("scalar call traversal budget exceeded"); } else {}
+    return ok[Int,Bytes](length(calls));
+}
+fn check_calls(program: &Ast.Program) -> Result[Int,Bytes] {
+    let state: Seq[Int] = seq[Int](length(program.functions));
+    let edges: Seq[Seq[Int]] = seq[Seq[Int]](length(program.functions));
+    for fi in 0..length(program.functions) {
+        append_to[Int](&mut state,0);
+        let calls: Seq[Int] = seq[Int](length(program.exprs)*4+1);
+        match add_calls(program,&at(program.functions,fi).body,&mut calls) { Result.Ok(n) => {}, Result.Err(e) => { return err[Int,Bytes](e); } }
+        for i in 0..length(at(program.functions,fi).requires) {
+            match add_calls(program,&at(at(program.functions,fi).requires,i).expr,&mut calls) { Result.Ok(n) => {}, Result.Err(e) => { return err[Int,Bytes](e); } }
+        }
+        for i in 0..length(at(program.functions,fi).ensures) {
+            match add_calls(program,&at(at(program.functions,fi).ensures,i).expr,&mut calls) { Result.Ok(n) => {}, Result.Err(e) => { return err[Int,Bytes](e); } }
+        }
+        append_to[Seq[Int]](&mut edges,calls);
+    }
+    let work: Seq[Event] = seq[Event](length(program.functions)*length(program.exprs)*8+16);
+    for fi in 0..length(program.functions) {
+        event(&mut work,1,fi,0,0,0);
+        loop length(program.functions)*length(program.exprs)*8+16 {
+            if length(work) == 0 { break; } else {}
+            let task: Event = pop[Event](&mut work);
+            if task.kind == 2 { set_at[Int](&mut state,task.op,2); } else {
+                if at(state,task.op) == 1 { return err[Int,Bytes]("recursive scalar function cannot be certified"); } else {}
+                if at(state,task.op) == 0 {
+                    set_at[Int](&mut state,task.op,1);
+                    event(&mut work,2,task.op,0,0,0);
+                    for j in 0..length(at(edges,task.op)) {
+                        let callee: Int = at(at(edges,task.op),length(at(edges,task.op))-j-1);
+                        event(&mut work,1,callee,0,0,0);
+                    }
+                } else {}
+            }
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+
+fn require_source(program: &Ast.Program, id: &Ast.ExprId, slots: &Seq[NamedSlot], cap: Int, out: &mut Bytes) -> Result[Int,Bytes] {
+    match append_source(program,id,slots,cap,&mut out) { Result.Ok(n) => { return ok[Int,Bytes](n); }, Result.Err(e) => { return err[Int,Bytes](e); } }
+}
+fn require_target(text: &Bytes, types: &Seq[Bool], row_len: Int, boolean: Bool, signatures: &Seq[Signature], function_body: Bool, out: &mut Bytes) -> Result[Int,Bytes] {
+    match append_target(text,types,row_len,boolean,signatures,function_body,&mut out) { Result.Ok(n) => { return ok[Int,Bytes](n); }, Result.Err(e) => { return err[Int,Bytes](e); } }
+}
+fn ensure_bytes(actual: &Bytes, expected: &Bytes) -> Result[Int,Bytes] {
+    if equal(actual,expected) { return ok[Int,Bytes](0); } else { return err[Int,Bytes]("emitted scalar callback statement differs from declaration"); }
+}
+fn ensure_next(generated: &Bytes, cursor: &mut Cursor, expected: &Bytes) -> Result[Int,Bytes] {
+    match line_at(generated,&mut cursor) {
+        Result.Err(e) => { return err[Int,Bytes](e); },
+        Result.Ok(actual) => { return ensure_bytes(&actual,expected); }
+    }
+}
+fn first_line(generated: &Bytes, header: &Bytes) -> Result[Bytes,Bytes] {
+    let position: Int = locate(generated,header,0);
+    if position < 0 { return err[Bytes,Bytes]("emitted scalar function or rule missing"); } else {}
+    let cursor: Cursor = Cursor { position: position };
+    return line_at(generated,&mut cursor);
+}
+
+pub fn reify(program: &Ast.Program, source: &Bytes, emitted: &Bytes) -> Result[Bytes,Bytes] {
+    if !equal(&program.source,source) { return err[Bytes,Bytes]("scalar certificate source bytes differ from parsed program"); } else {}
+    let suffix: Bytes = bytes(length(source)*4+64);
+    Buffers.append(&mut suffix,"const _RAL_CERTIFIED_SOURCE: &str = "); quote(&mut suffix,source); Buffers.append(&mut suffix,";\n");
+    if length(emitted) < length(suffix) || !Buffers.range_equal(emitted,length(emitted)-length(suffix),length(suffix),&suffix,0,length(suffix)) {
+        return err[Bytes,Bytes]("emitted artifact lacks complete original RAL source declaration");
+    } else {}
+    let raw: Bytes = slice(emitted,0,length(emitted)-length(suffix),length(emitted)-length(suffix));
+    match LoweringValidation.validate(program,&raw) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+    match check_calls(program) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+    let cap: Int = length(emitted)*64+length(source)*8+8192;
+    let signatures: Seq[Signature] = seq[Signature](length(program.functions));
+    for fi in 0..length(program.functions) {
+        let param_types: Seq[Bool] = seq[Bool](length(at(program.functions,fi).params));
+        for pi in 0..length(at(program.functions,fi).params) {
+            append_to[Bool](&mut param_types,equal(&Ast.text(program,&at(at(program.functions,fi).params,pi).ty,at(at(program.functions,fi).params,pi).ty.length),"Bool"));
+        }
+        let result_boolean: Bool = equal(&Ast.text(program,&at(program.functions,fi).result,at(program.functions,fi).result.length),"Bool");
+        append_to[Signature](&mut signatures,Signature { params: param_types, result_boolean: result_boolean });
+    }
+    let source_functions: Bytes = bytes(cap);
+    let target_functions: Bytes = bytes(cap);
+    for fi in 0..length(program.functions) {
+        if fi > 0 { Buffers.append(&mut source_functions,", "); Buffers.append(&mut target_functions,", "); } else {}
+        let slots: Seq[NamedSlot] = seq[NamedSlot](length(at(program.functions,fi).params)+1);
+        let types: Seq[Bool] = seq[Bool](length(at(program.functions,fi).params)+1);
+        let header: Bytes = bytes(128+length(at(program.functions,fi).params)*32);
+        Buffers.append(&mut header,"fn f"); num(&mut header,fi); Buffers.append(&mut header,"(");
+        for pi in 0..length(at(program.functions,fi).params) {
+            if pi > 0 { Buffers.append(&mut header,", "); } else {}
+            Buffers.append(&mut header,"a"); num(&mut header,pi); Buffers.append(&mut header,": i64");
+            let name: Bytes = Ast.text(program,&at(at(program.functions,fi).params,pi).name,at(at(program.functions,fi).params,pi).name.length);
+            let boolean: Bool = at(at(signatures,fi).params,pi);
+            add_slot(&mut slots,name,pi,boolean);
+            append_to[Bool](&mut types,boolean);
+        }
+        Buffers.append(&mut header,") -> i64 {");
+        let contracted: Bool = length(at(program.functions,fi).requires) != 0 || length(at(program.functions,fi).ensures) != 0;
+        Buffers.append(&mut source_functions,"("); num(&mut source_functions,length(at(program.functions,fi).params)); Buffers.append(&mut source_functions,", ");
+        Buffers.append(&mut target_functions,"("); num(&mut target_functions,length(at(program.functions,fi).params)); Buffers.append(&mut target_functions,", ");
+        if contracted {
+            Buffers.append(&mut header,"\n");
+            let position: Int = locate(&raw,&header,0);
+            if position < 0 { return err[Bytes,Bytes]("emitted contracted scalar function missing"); } else {}
+            let cursor: Cursor = Cursor { position: position+length(header) };
+            let source_pre: Bytes = bytes(cap);
+            let target_pre: Bytes = bytes(cap);
+            for ri in 0..length(at(program.functions,fi).requires) {
+                if ri > 0 { Buffers.append(&mut source_pre,", "); Buffers.append(&mut target_pre,", "); } else {}
+                let reason: Bytes = bytes(cap);
+                Buffers.append(&mut reason,"pure function ");
+                Buffers.append(&mut reason,&Ast.text(program,&at(program.functions,fi).name,at(program.functions,fi).name.length));
+                Buffers.append(&mut reason," precondition ");
+                Buffers.append(&mut reason,&Ast.text(program,&at(at(program.functions,fi).requires,ri).name,at(at(program.functions,fi).requires,ri).name.length));
+                Buffers.append(&mut reason," failed");
+                let line: Bytes = bytes(cap);
+                match next_line(&raw,&mut cursor) { Result.Ok(value) => { Buffers.append(&mut line,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                let rendered: Bytes = bytes(cap);
+                match guard_line(&line,"panic!",&reason) { Result.Ok(value) => { Buffers.append(&mut rendered,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                if !printable(&reason) { return err[Bytes,Bytes]("scalar certificate requires ASCII printable guard names"); } else {}
+                Buffers.append(&mut source_pre,"("); quote(&mut source_pre,&reason); Buffers.append(&mut source_pre,", ");
+                match require_source(program,&at(at(program.functions,fi).requires,ri).expr,&slots,cap,&mut source_pre) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                Buffers.append(&mut source_pre,")");
+                Buffers.append(&mut target_pre,"("); quote(&mut target_pre,&reason); Buffers.append(&mut target_pre,", ");
+                match require_target(&rendered,&types,0,false,&signatures,true,&mut target_pre) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                Buffers.append(&mut target_pre,")");
+            }
+            let body_line: Bytes = bytes(cap);
+            match next_line(&raw,&mut cursor) { Result.Ok(value) => { Buffers.append(&mut body_line,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            let body: Bytes = bytes(cap);
+            match from_line(&body_line,"  let result: i64 = ",";") { Result.Ok(value) => { Buffers.append(&mut body,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            Buffers.append(&mut source_functions,"(ScalarLowering.SourceExpr.contract [");
+            Buffers.append(&mut source_functions,&source_pre);
+            Buffers.append(&mut source_functions,"] ");
+            match require_source(program,&at(program.functions,fi).body,&slots,cap,&mut source_functions) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            Buffers.append(&mut target_functions,"(ScalarLowering.RustExpr.contract [");
+            Buffers.append(&mut target_functions,&target_pre);
+            Buffers.append(&mut target_functions,"] ");
+            match require_target(&body,&types,0,at(signatures,fi).result_boolean,&signatures,true,&mut target_functions) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            let result_name: Bytes = "result";
+            add_slot(&mut slots,result_name,length(types),at(signatures,fi).result_boolean);
+            append_to[Bool](&mut types,at(signatures,fi).result_boolean);
+            let source_post: Bytes = bytes(cap);
+            let target_post: Bytes = bytes(cap);
+            for ei in 0..length(at(program.functions,fi).ensures) {
+                if ei > 0 { Buffers.append(&mut source_post,", "); Buffers.append(&mut target_post,", "); } else {}
+                let reason: Bytes = bytes(cap);
+                Buffers.append(&mut reason,"pure function ");
+                Buffers.append(&mut reason,&Ast.text(program,&at(program.functions,fi).name,at(program.functions,fi).name.length));
+                Buffers.append(&mut reason," postcondition ");
+                Buffers.append(&mut reason,&Ast.text(program,&at(at(program.functions,fi).ensures,ei).name,at(at(program.functions,fi).ensures,ei).name.length));
+                Buffers.append(&mut reason," failed");
+                let line: Bytes = bytes(cap);
+                match next_line(&raw,&mut cursor) { Result.Ok(value) => { Buffers.append(&mut line,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                let rendered: Bytes = bytes(cap);
+                match guard_line(&line,"panic!",&reason) { Result.Ok(value) => { Buffers.append(&mut rendered,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                if !printable(&reason) { return err[Bytes,Bytes]("scalar certificate requires ASCII printable guard names"); } else {}
+                Buffers.append(&mut source_post,"("); quote(&mut source_post,&reason); Buffers.append(&mut source_post,", ");
+                match require_source(program,&at(at(program.functions,fi).ensures,ei).expr,&slots,cap,&mut source_post) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                Buffers.append(&mut source_post,")");
+                Buffers.append(&mut target_post,"("); quote(&mut target_post,&reason); Buffers.append(&mut target_post,", ");
+                match require_target(&rendered,&types,0,false,&signatures,true,&mut target_post) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                Buffers.append(&mut target_post,")");
+            }
+            Buffers.append(&mut source_functions," ["); Buffers.append(&mut source_functions,&source_post); Buffers.append(&mut source_functions,"])");
+            Buffers.append(&mut target_functions," ["); Buffers.append(&mut target_functions,&target_post); Buffers.append(&mut target_functions,"])");
+            match ensure_next(&raw,&mut cursor,"  result") { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            match ensure_next(&raw,&mut cursor,"}") { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+        } else {
+            Buffers.append(&mut header," ");
+            let position: Int = locate(&raw,&header,0);
+            if position < 0 { return err[Bytes,Bytes]("emitted scalar function missing"); } else {}
+            let cursor: Cursor = Cursor { position: position };
+            let line: Bytes = bytes(cap);
+            match next_line(&raw,&mut cursor) { Result.Ok(value) => { Buffers.append(&mut line,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            let rendered: Bytes = bytes(cap);
+            match from_line(&line,&header," }") { Result.Ok(value) => { Buffers.append(&mut rendered,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            match require_source(program,&at(program.functions,fi).body,&slots,cap,&mut source_functions) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            match require_target(&rendered,&types,0,at(signatures,fi).result_boolean,&signatures,true,&mut target_functions) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+        }
+        Buffers.append(&mut source_functions,")"); Buffers.append(&mut target_functions,")");
+    }
+    let source_rules: Bytes = bytes(cap);
+    let target_rules: Bytes = bytes(cap);
+    let source_actions: Bytes = bytes(cap);
+    let target_actions: Bytes = bytes(cap);
+    let rule_count: Int = 0;
+    let action_count: Int = 0;
+    for ti in 0..length(program.tables) {
+        let row_slots: Seq[NamedSlot] = seq[NamedSlot](length(at(program.tables,ti).fields));
+        let row_types: Seq[Bool] = seq[Bool](length(at(program.tables,ti).fields));
+        for fi in 0..length(at(program.tables,ti).fields) {
+            let name: Bytes = bytes(at(at(program.tables,ti).fields,fi).name.length+4);
+            Buffers.append(&mut name,"row."); Buffers.append(&mut name,&Ast.text(program,&at(at(program.tables,ti).fields,fi).name,at(at(program.tables,ti).fields,fi).name.length));
+            let boolean: Bool = equal(&Ast.text(program,&at(at(program.tables,ti).fields,fi).ty,at(at(program.tables,ti).fields,fi).ty.length),"Bool");
+            add_slot(&mut row_slots,name,fi,boolean);
+            append_to[Bool](&mut row_types,boolean);
+        }
+        for ri in 0..length(at(program.tables,ti).invariants) {
+            if rule_count > 0 { Buffers.append(&mut source_rules,", "); Buffers.append(&mut target_rules,", "); } else {}
+            rule_count = rule_count + 1;
+            let header: Bytes = bytes(96);
+            Buffers.append(&mut header,"fn rule_"); num(&mut header,ti); Buffers.append(&mut header,"_"); num(&mut header,ri);
+            Buffers.append(&mut header,"(row: &[i64]) -> bool { ");
+            let line: Bytes = bytes(cap);
+            match first_line(&raw,&header) { Result.Ok(value) => { Buffers.append(&mut line,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            let rendered: Bytes = bytes(cap);
+            match from_line(&line,&header," }") { Result.Ok(value) => { Buffers.append(&mut rendered,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            match require_source(program,&at(at(program.tables,ti).invariants,ri).expr,&row_slots,cap,&mut source_rules) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            match require_target(&rendered,&row_types,length(row_types),false,&signatures,false,&mut target_rules) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+        }
+        for ai in 0..length(at(program.tables,ti).transitions) {
+            if action_count > 0 { Buffers.append(&mut source_actions,", "); Buffers.append(&mut target_actions,", "); } else {}
+            action_count = action_count + 1;
+            let slots: Seq[NamedSlot] = seq[NamedSlot](length(at(program.tables,ti).fields)+length(at(at(program.tables,ti).transitions,ai).params));
+            let types: Seq[Bool] = seq[Bool](length(at(program.tables,ti).fields)+length(at(at(program.tables,ti).transitions,ai).params));
+            for fi in 0..length(at(program.tables,ti).fields) {
+                let name: Bytes = bytes(length(&at(row_slots,fi).name));
+                Buffers.append(&mut name,&at(row_slots,fi).name);
+                add_slot(&mut slots,name,fi,at(row_types,fi));
+                append_to[Bool](&mut types,at(row_types,fi));
+            }
+            for pi in 0..length(at(at(program.tables,ti).transitions,ai).params) {
+                let name: Bytes = Ast.text(program,&at(at(at(program.tables,ti).transitions,ai).params,pi).name,at(at(at(program.tables,ti).transitions,ai).params,pi).name.length);
+                let boolean: Bool = equal(&Ast.text(program,&at(at(at(program.tables,ti).transitions,ai).params,pi).ty,at(at(at(program.tables,ti).transitions,ai).params,pi).ty.length),"Bool");
+                add_slot(&mut slots,name,length(row_types)+pi,boolean);
+                append_to[Bool](&mut types,boolean);
+            }
+            let header: Bytes = bytes(160);
+            Buffers.append(&mut header,"fn action_"); num(&mut header,ti); Buffers.append(&mut header,"_"); num(&mut header,ai);
+            Buffers.append(&mut header,"(row: &[i64], args: &[i64], out: &mut [i64]) -> Result<(), &'static str> {\n");
+            let position: Int = locate(&raw,&header,0);
+            if position < 0 { return err[Bytes,Bytes]("emitted action callback missing"); } else {}
+            let cursor: Cursor = Cursor { position: position+length(header) };
+            Buffers.append(&mut source_actions,"(["); Buffers.append(&mut target_actions,"([");
+            for gi in 0..length(at(at(program.tables,ti).transitions,ai).requires) {
+                if gi > 0 { Buffers.append(&mut source_actions,", "); Buffers.append(&mut target_actions,", "); } else {}
+                let name: Bytes = Ast.text(program,&at(at(at(program.tables,ti).transitions,ai).requires,gi).name,at(at(at(program.tables,ti).transitions,ai).requires,gi).name.length);
+                if !printable(&name) { return err[Bytes,Bytes]("scalar certificate requires ASCII printable guard names"); } else {}
+                let line: Bytes = bytes(cap);
+                match next_line(&raw,&mut cursor) { Result.Ok(value) => { Buffers.append(&mut line,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                let rendered: Bytes = bytes(cap);
+                match guard_line(&line,"return Err",&name) { Result.Ok(value) => { Buffers.append(&mut rendered,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                Buffers.append(&mut source_actions,"("); quote(&mut source_actions,&name); Buffers.append(&mut source_actions,", ");
+                match require_source(program,&at(at(at(program.tables,ti).transitions,ai).requires,gi).expr,&slots,cap,&mut source_actions) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                Buffers.append(&mut source_actions,")");
+                Buffers.append(&mut target_actions,"("); quote(&mut target_actions,&name); Buffers.append(&mut target_actions,", ");
+                match require_target(&rendered,&types,length(row_types),false,&signatures,false,&mut target_actions) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                Buffers.append(&mut target_actions,")");
+            }
+            Buffers.append(&mut source_actions,"], ["); Buffers.append(&mut target_actions,"], [");
+            for fi in 0..length(at(program.tables,ti).fields) {
+                if fi > 0 { Buffers.append(&mut source_actions,", "); Buffers.append(&mut target_actions,", "); } else {}
+                let expected_line: Bytes = bytes(64);
+                Buffers.append(&mut expected_line,"  let next_"); num(&mut expected_line,fi); Buffers.append(&mut expected_line,": i64 = ");
+                let line: Bytes = bytes(cap);
+                match next_line(&raw,&mut cursor) { Result.Ok(value) => { Buffers.append(&mut line,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                let rendered: Bytes = bytes(cap);
+                match from_line(&line,&expected_line,";") { Result.Ok(value) => { Buffers.append(&mut rendered,&value); }, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                let assignment: Int = -1;
+                for j in 0..length(at(at(program.tables,ti).transitions,ai).assignments) {
+                    if equal_span(program,&at(at(at(program.tables,ti).transitions,ai).assignments,j).field,&at(at(program.tables,ti).fields,fi).name) {
+                        assignment = j; break;
+                    } else {}
+                }
+                if assignment < 0 {
+                    let old: Bytes = bytes(32);
+                    Buffers.append(&mut old,"row["); num(&mut old,fi); Buffers.append(&mut old,"]");
+                    if !equal(&rendered,&old) { return err[Bytes,Bytes]("unchanged field does not copy old row"); } else {}
+                    Buffers.append(&mut source_actions,"none"); Buffers.append(&mut target_actions,"none");
+                } else {
+                    Buffers.append(&mut source_actions,"some ");
+                    match require_source(program,&at(at(at(program.tables,ti).transitions,ai).assignments,assignment).value,&slots,cap,&mut source_actions) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                    Buffers.append(&mut target_actions,"some ");
+                    match require_target(&rendered,&types,length(row_types),at(row_types,fi),&signatures,false,&mut target_actions) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+                }
+            }
+            Buffers.append(&mut source_actions,"])"); Buffers.append(&mut target_actions,"])");
+            for fi in 0..length(at(program.tables,ti).fields) {
+                let expected: Bytes = bytes(64);
+                Buffers.append(&mut expected,"  out["); num(&mut expected,fi); Buffers.append(&mut expected,"] = next_"); num(&mut expected,fi); Buffers.append(&mut expected,";");
+                match ensure_next(&raw,&mut cursor,&expected) { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            }
+            match ensure_next(&raw,&mut cursor,"  Ok(())") { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+            match ensure_next(&raw,&mut cursor,"}") { Result.Ok(n) => {}, Result.Err(e) => { return err[Bytes,Bytes](e); } }
+        }
+    }
+    let proof: Bytes = bytes(cap*4+length(source)*2+length(emitted)*2);
+    Buffers.append(&mut proof,"import ScalarLowering\n-- RAL_SOURCE_BYTES_HEX "); hex(&mut proof,source);
+    Buffers.append(&mut proof,"\n-- RAL_TARGET_BYTES_HEX "); hex(&mut proof,emitted);
+    Buffers.append(&mut proof,"\n\n/- Program-specific reification of parsed RAL and independently decoded emitted Rust.\n   Full-unit coverage is checked by the structural validator before this file is emitted. -/\nnamespace ScalarCertificate\nopen ScalarLowering\n");
+    Buffers.append(&mut proof,"def sourceFunctions : List (Nat × SourceExpr) := ["); Buffers.append(&mut proof,&source_functions); Buffers.append(&mut proof,"]\n");
+    Buffers.append(&mut proof,"def targetFunctions : List (Nat × RustExpr) := ["); Buffers.append(&mut proof,&target_functions); Buffers.append(&mut proof,"]\n");
+    Buffers.append(&mut proof,"def sourceActions : List (List (String × SourceExpr) × List (Option SourceExpr)) := ["); Buffers.append(&mut proof,&source_actions); Buffers.append(&mut proof,"]\n");
+    Buffers.append(&mut proof,"def targetActions : List (List (String × RustExpr) × List (Option RustExpr)) := ["); Buffers.append(&mut proof,&target_actions); Buffers.append(&mut proof,"]\n");
+    Buffers.append(&mut proof,"def sourceRules : List SourceExpr := ["); Buffers.append(&mut proof,&source_rules); Buffers.append(&mut proof,"]\n");
+    Buffers.append(&mut proof,"def targetRules : List RustExpr := ["); Buffers.append(&mut proof,&target_rules); Buffers.append(&mut proof,"]\n");
+    Buffers.append(&mut proof,"\ntheorem functions_reify :\n    targetFunctions = sourceFunctions.map (fun (n, body) => (n, lower body)) := by\n  simp [sourceFunctions, targetFunctions, lower]\ntheorem actions_reify :\n    targetActions = sourceActions.map\n      (fun (g, u) => (g.map (fun (n, e) => (n, lower e)), u.map (Option.map lower))) := by\n  simp [sourceActions, targetActions, lower]\ntheorem rules_reify : targetRules = sourceRules.map lower := by\n  simp [sourceRules, targetRules, lower]\n\n-- All fuel levels preserve guards, failures and simultaneous old-row updates.\n-- The model's fuel must be sufficient for the evaluated expression graph.\ntheorem checked_actions (valid : List Int → Bool) (fuel i : Nat) (old args : List Int) :\n    (match sourceActions[i]? with\n     | none => none\n     | some (g, u) => some (checkedSourceAction valid sourceFunctions fuel g u old args)) =\n    (match targetActions[i]? with\n     | none => none\n     | some (g, u) => some (checkedTargetAction valid targetFunctions fuel g u old args)) := by\n  rw [actions_reify, functions_reify]\n  simp only [List.getElem?_map]\n  cases sourceActions[i]? with\n  | none => rfl\n  | some pair =>\n    obtain ⟨g, u⟩ := pair\n    simp only [Option.map_some, Option.some.injEq]\n    exact checked_action_preservation valid sourceFunctions fuel g u old args\n\n-- Every declared invariant and every pure function body is evaluated against\n-- the independently decoded function table, not inlined as source text.\ntheorem rules_eval (fuel i : Nat) (env : List Int) :\n    (sourceRules[i]?.map (fun e => sourceEval sourceFunctions fuel e env)) =\n    (targetRules[i]?.map (fun e => rustEval targetFunctions fuel e env)) := by\n  rw [rules_reify, functions_reify]\n  simp [List.getElem?_map, expression_preservation, Function.comp_def]\n\ntheorem functions_eval (fuel i : Nat) (env : List Int) :\n    (sourceFunctions[i]?.map (fun (arity, body) =>\n      (arity, sourceEval sourceFunctions fuel body env))) =\n    (targetFunctions[i]?.map (fun (arity, body) =>\n      (arity, rustEval targetFunctions fuel body env))) := by\n  rw [functions_reify]\n  simp [List.getElem?_map, expression_preservation, Function.comp_def]\n\n#print axioms ScalarCertificate.functions_reify\n#print axioms ScalarCertificate.actions_reify\n#print axioms ScalarCertificate.rules_reify\n#print axioms ScalarCertificate.checked_actions\n#print axioms ScalarCertificate.rules_eval\n#print axioms ScalarCertificate.functions_eval\nend ScalarCertificate\n");
+    return ok[Bytes,Bytes](proof);
+}

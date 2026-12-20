@@ -1,0 +1,8 @@
+type Amount = Int[-4, 4];
+type Total = Int[-12, 12];
+type Numbers = Seq[Amount, 3];
+// A nominal range proof alone cannot establish this content-dependent claim.
+fn Incorrect(xs: Numbers) -> Total {
+    ensure always_zero: result == 0;
+    fold[Total](xs)
+}

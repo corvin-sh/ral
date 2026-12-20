@@ -1,0 +1,276 @@
+module SelftestProof;
+import "compiler/ast.ral";
+import "compiler/parser.ral";
+import "compiler/codegen.ral";
+import "compiler/loweringvalidation.ral";
+import "compiler/scalarcertificate.ral";
+import "compiler/semantics.ral";
+import "compiler/selftestproofhelpers.ral";
+import "compiler/selftestproofsemantics.ral";
+import "compiler/selftestsupport.ral";
+import "stdlib/buffers.ral";
+
+fn fixture(name: &Bytes) -> Bytes {
+    let path: Bytes = bytes(length(name)+80);
+    Buffers.append(&mut path,"verification/self-hosting/baseline-r8/examples/");
+    Buffers.append(&mut path,name);
+    Buffers.append(&mut path,".ral");
+    return host_read(&path,1048576);
+}
+fn generated(program: &Ast.Program) -> Bytes {
+    match Codegen.generate(program) {
+        Result.Ok(unit) => { return unit; },
+        Result.Err(reason) => { return fail[Bytes](reason); }
+    }
+}
+fn occurrence(text: &Bytes, needle: &Bytes) -> Int {
+    if length(needle) == 0 || length(needle) > length(text) { return -1; } else {}
+    for i in 0..length(text)-length(needle)+1 {
+        if Buffers.range_equal(text,i,length(needle),needle,0,length(needle)) { return i; } else {}
+    }
+    return -1;
+}
+fn replace_first(text: &Bytes, before: &Bytes, after: &Bytes) -> Bytes {
+    let at_byte: Int = occurrence(text,before);
+    if at_byte < 0 { return fail[Bytes]("expected original native mutation anchor absent"); } else {}
+    let changed: Bytes = bytes(length(text)-length(before)+length(after));
+    Buffers.append_range(&mut changed,text,0,at_byte);
+    Buffers.append(&mut changed,after);
+    Buffers.append_range(&mut changed,text,at_byte+length(before),length(text)-at_byte-length(before));
+    if equal(&changed,text) { return fail[Bytes]("mutation failed to alter native unit"); } else {}
+    return changed;
+}
+fn swap_lines(unit: &Bytes, first: &Bytes, second: &Bytes) -> Bytes {
+    let a: Bytes = containing_line(unit,first);
+    let b: Bytes = containing_line(unit,second);
+    if equal(&a,&b) { return fail[Bytes]("guard swap requires distinct lines"); } else {}
+    let intermediate: Bytes = replace_first(unit,&a,"__RAL_SELFTEST_SWAPPING_GUARDS__");
+    let exchanged: Bytes = replace_first(&intermediate,&b,&a);
+    return replace_first(&exchanged,"__RAL_SELFTEST_SWAPPING_GUARDS__",&b);
+}
+fn containing_line(unit: &Bytes, needle: &Bytes) -> Bytes {
+    let offset: Int = occurrence(unit,needle);
+    if offset < 0 { return fail[Bytes]("required emitted guard missing"); } else {}
+    let start: Int = offset;
+    for i in 0..offset {
+        if get(unit,i) == 10 { start = i+1; } else {}
+    }
+    let finish: Int = length(unit);
+    for i in 0..length(unit) {
+        if i >= offset && get(unit,i) == 10 { finish = i; break; } else {}
+    }
+    return slice(unit,start,finish-start,finish-start);
+}
+fn accepted_lowering(program: &Ast.Program, unit: &Bytes) -> Int {
+    match LoweringValidation.validate(program,unit) {
+        Result.Ok(n) => { return SelftestSupport.expect(true,"complete generated native unit validated"); },
+        Result.Err(e) => { return fail[Int](e); }
+    }
+}
+fn rejected_lowering(program: &Ast.Program, unit: &Bytes) -> Int {
+    match LoweringValidation.validate(program,unit) {
+        Result.Err(e) => { return SelftestSupport.expect(true,"altered or unsupported native unit rejected"); },
+        Result.Ok(n) => { return fail[Int]("invalid native unit admitted"); }
+    }
+}
+fn accepted_certificate(program: &Ast.Program, source: &Bytes, unit: &Bytes) -> Int {
+    let attached: Bytes = ScalarCertificate.attach_source(unit,source,length(unit)+length(source)*4+128);
+    match ScalarCertificate.reify(program,source,&attached) {
+        Result.Ok(proof) => { return 1; },
+        Result.Err(e) => { return fail[Int](e); }
+    }
+}
+fn rejected_certificate(program: &Ast.Program, source: &Bytes, artifact: &Bytes) -> Int {
+    match ScalarCertificate.reify(program,source,artifact) {
+        Result.Err(e) => { return SelftestSupport.expect(true,"altered scalar artifact rejected"); },
+        Result.Ok(proof) => { return fail[Int]("altered scalar artifact certified"); }
+    }
+}
+fn rejected_attached(program: &Ast.Program, source: &Bytes, unit: &Bytes) -> Int {
+    let artifact: Bytes = ScalarCertificate.attach_source(unit,source,length(unit)+length(source)*4+128);
+    return rejected_certificate(program,source,&artifact);
+}
+fn lower_counter() -> Int {
+    let source: Bytes = fixture("keyed-counter");
+    let program: Ast.Program = SelftestProofHelpers.parse(slice(&source,0,length(source),length(source)));
+    let unit: Bytes = generated(&program);
+    let checks: Int = accepted_lowering(&program,&unit);
+    let before: Seq[Bytes] = seq[Bytes](5);
+    append_to[Bytes](&mut before,"std::ops::Add::add(row[0], args[0])");
+    append_to[Bytes](&mut before,"  out[0] = next_0;");
+    append_to[Bytes](&mut before,"keyed: true");
+    append_to[Bytes](&mut before,"  Ok(())");
+    append_to[Bytes](&mut before,"ral_runtime::run_application(&APPLICATION)");
+    let after: Seq[Bytes] = seq[Bytes](5);
+    append_to[Bytes](&mut after,"std::ops::Sub::sub(row[0], args[0])");
+    append_to[Bytes](&mut after,"  out[0] = row[0];");
+    append_to[Bytes](&mut after,"keyed: false");
+    append_to[Bytes](&mut after,"  println!(\"premature success\");\n  Ok(())");
+    append_to[Bytes](&mut after,"println!(\"success\"); ral_runtime::run_application(&APPLICATION)");
+    for i in 0..5 { checks = checks + rejected_lowering(&program,&replace_first(&unit,&at(before,i),&at(after,i))); }
+    let changed_source: Bytes = replace_first(&source,"keyed transition add","transition add");
+    let changed: Ast.Program = SelftestProofHelpers.parse(changed_source);
+    checks = checks + rejected_lowering(&changed,&unit);
+    return SelftestSupport.record("lowering_validation::tests::independently_validates_complete_keyed_counter_artifact",checks);
+}
+fn lower_unsupported() -> Int {
+    let program: Ast.Program = SelftestProofHelpers.parse("type N = Int[0, 10]; record R { n: N; } table T { n: N; }");
+    let unit: Bytes = generated(&program);
+    let checks: Int = rejected_lowering(&program,&unit);
+    return SelftestSupport.record("lowering_validation::tests::unsupported_features_never_pass_structural_validation",checks);
+}
+fn lower_functions() -> Int {
+    let program: Ast.Program = SelftestProofHelpers.parse("type N = Int[0, 10]; fn id(n: N) -> N { n } table T { n: N; transition inc() { set n = id(row.n); } }");
+    let unit: Bytes = generated(&program);
+    let checks: Int = accepted_lowering(&program,&unit);
+    checks = checks + rejected_lowering(&program,&replace_first(&unit,"f0(row[0])","row[0]"));
+    return SelftestSupport.record("lowering_validation::tests::scalar_pure_functions_retain_structural_validation",checks);
+}
+fn lower_enums() -> Int {
+    let source: Bytes = fixture("scalar-enums");
+    let program: Ast.Program = SelftestProofHelpers.parse(source);
+    let unit: Bytes = generated(&program);
+    let checks: Int = accepted_lowering(&program,&unit);
+    let old: Seq[Bytes] = seq[Bytes](6);
+    append_to[Bytes](&mut old,"2i64 => 2i64,"); append_to[Bytes](&mut old,"0i64 => 1i64,");
+    append_to[Bytes](&mut old,"1i64 => 2i64,"); append_to[Bytes](&mut old,"let result: i64 = (match a0 {");
+    append_to[Bytes](&mut old,"Kind::Enum(&[\"Open\", \"Paused\", \"Closed\"])");
+    append_to[Bytes](&mut old,"pure function advance postcondition never_open failed");
+    let new: Seq[Bytes] = seq[Bytes](6);
+    append_to[Bytes](&mut new,"3i64 => 2i64,"); append_to[Bytes](&mut new,"0i64 => 2i64,");
+    append_to[Bytes](&mut new,"0i64 => 2i64,"); append_to[Bytes](&mut new,"let result: i64 = (match 0i64 {");
+    append_to[Bytes](&mut new,"Kind::Enum(&[\"Paused\", \"Open\", \"Closed\"])");
+    append_to[Bytes](&mut new,"pure function advance postcondition bypassed");
+    for i in 0..6 { checks = checks + rejected_lowering(&program,&replace_first(&unit,&at(old,i),&at(new,i))); }
+    return SelftestSupport.record("lowering_validation::tests::closed_enum_nominal_matches_and_contracts_are_validated_as_full_unit",checks);
+}
+fn certificate_counter() -> Int {
+    let source: Bytes = fixture("keyed-counter");
+    let program: Ast.Program = SelftestProofHelpers.parse(slice(&source,0,length(source),length(source)));
+    let unit: Bytes = generated(&program);
+    let artifact: Bytes = ScalarCertificate.attach_source(&unit,&source,length(unit)+length(source)*4+128);
+    let checks: Int = accepted_certificate(&program,&source,&unit);
+    let old: Seq[Bytes] = seq[Bytes](9);
+    append_to[Bytes](&mut old,"std::ops::Add::add(row[0], args[0])");
+    append_to[Bytes](&mut old,"  if !((row[1] != 0))"); append_to[Bytes](&mut old,"args[0]");
+    append_to[Bytes](&mut old,"out[0] = next_0;"); append_to[Bytes](&mut old,"keyed: true");
+    append_to[Bytes](&mut old,"name: \"add\", keyed: true"); append_to[Bytes](&mut old,"return Err(\"enabled\")");
+    append_to[Bytes](&mut old,"const _RAL_CERTIFIED_SOURCE:"); append_to[Bytes](&mut old,"  Ok(())");
+    let new: Seq[Bytes] = seq[Bytes](9);
+    append_to[Bytes](&mut new,"std::ops::Sub::sub(row[0], args[0])");
+    append_to[Bytes](&mut new,"  if !(true)"); append_to[Bytes](&mut new,"row[0]");
+    append_to[Bytes](&mut new,"out[0] = row[0];"); append_to[Bytes](&mut new,"keyed: false");
+    append_to[Bytes](&mut new,"name: \"subtract\", keyed: true"); append_to[Bytes](&mut new,"return Err(\"bypassed\")");
+    append_to[Bytes](&mut new,"const _OMITTED_SOURCE:"); append_to[Bytes](&mut new,"  println!(\"premature success\");\n  Ok(())");
+    for i in 0..9 { checks = checks + rejected_certificate(&program,&source,&replace_first(&artifact,&at(old,i),&at(new,i))); }
+    let declaration: Bytes = replace_first(&source,"type Count = Int[0, 1000000];","type Count = Int[0, 1000000];\ntype Unused = Int[0, 1];");
+    let changed: Ast.Program = SelftestProofHelpers.parse(slice(&declaration,0,length(declaration),length(declaration)));
+    checks = checks + rejected_certificate(&changed,&declaration,&artifact);
+    let unkeyed: Bytes = replace_first(&source,"keyed transition add","transition add");
+    let changed_key: Ast.Program = SelftestProofHelpers.parse(slice(&unkeyed,0,length(unkeyed),length(unkeyed)));
+    checks = checks + rejected_certificate(&changed_key,&unkeyed,&artifact);
+    return SelftestSupport.record("scalar_certificate::tests::emitted_counter_reifies_guard_operator_slots_assignment_and_keyed_metadata",checks);
+}
+fn certificate_decoder() -> Int {
+    let types: Seq[Bool] = seq[Bool](2);
+    append_to[Bool](&mut types,false); append_to[Bool](&mut types,true);
+    let signatures: Seq[ScalarCertificate.Signature] = seq[ScalarCertificate.Signature](0);
+    let checks: Int = 0;
+    match ScalarCertificate.decode_target("(row[1] != 0)",&types,2,false,&signatures,false) {
+        Result.Ok(decoded) => { checks = checks + SelftestSupport.expect(decoded.kind == 2 && decoded.boolean && equal(&decoded.lean,"(ScalarLowering.RustExpr.slot 1 true)"),"boolean row slot decoded structurally"); },
+        Result.Err(reason) => { return fail[Int](reason); }
+    }
+    match ScalarCertificate.decode_target("(((row[1] != 0)) as i64)",&types,2,true,&signatures,false) {
+        Result.Ok(decoded) => { checks = checks + SelftestSupport.expect(decoded.kind == 2 && decoded.boolean && equal(&decoded.lean,"(ScalarLowering.RustExpr.slot 1 true)"),"boolean-to-i64 assignment decoded as slot"); },
+        Result.Err(reason) => { return fail[Int](reason); }
+    }
+    let invalid: Seq[Bytes] = seq[Bytes](5);
+    append_to[Bytes](&mut invalid,"(row[1] != 1)"); append_to[Bytes](&mut invalid,"(row[2] != 0)");
+    append_to[Bytes](&mut invalid,"row[1] + 1"); append_to[Bytes](&mut invalid,"(row[1] != 0); panic!()");
+    append_to[Bytes](&mut invalid,"std::ops::Div::div(row[0], row[0])");
+    for i in 0..5 {
+        match ScalarCertificate.decode_target(&at(invalid,i),&types,2,false,&signatures,false) {
+            Result.Err(reason) => { checks = checks + SelftestSupport.expect(true,"decoder rejects malformed/partial native scalar expression"); },
+            Result.Ok(decoded) => { return fail[Int]("partial or unsupported target expression decoded"); }
+        }
+    }
+    return SelftestSupport.record("scalar_certificate::tests::target_expression_decoder_rejects_partial_syntax_and_roundtrips_boolean_slot",checks);
+}
+fn certificate_calls() -> Int {
+    let source: Bytes = fixture("scalar-calls");
+    let program: Ast.Program = SelftestProofHelpers.parse(slice(&source,0,length(source),length(source)));
+    let unit: Bytes = generated(&program);
+    let checks: Int = accepted_lowering(&program,&unit) + accepted_certificate(&program,&source,&unit);
+    let old: Seq[Bytes] = seq[Bytes](4);
+    append_to[Bytes](&mut old,"let result: i64 = std::ops::Add::add(a0, a1);");
+    append_to[Bytes](&mut old,"f1(a0, a1)");
+    append_to[Bytes](&mut old,"f2(row[0], std::ops::Add::add(row[0], args[0]))");
+    append_to[Bytes](&mut old,"  if !((std::ops::Add::add(a0, a1) <= (1000i64)))");
+    let new: Seq[Bytes] = seq[Bytes](4);
+    append_to[Bytes](&mut new,"let result: i64 = std::ops::Sub::sub(a0, a1);");
+    append_to[Bytes](&mut new,"f1(a1, a0)"); append_to[Bytes](&mut new,"f2(row[0], (0i64))");
+    append_to[Bytes](&mut new,"  if !(true)");
+    for i in 0..4 { checks = checks + rejected_attached(&program,&source,&replace_first(&unit,&at(old,i),&at(new,i))); }
+    return SelftestSupport.record("scalar_certificate::tests::generated_forward_scalar_calls_reify_and_mutations_fail_closed",checks);
+}
+fn certificate_enums() -> Int {
+    let source: Bytes = fixture("scalar-enums");
+    let program: Ast.Program = SelftestProofHelpers.parse(slice(&source,0,length(source),length(source)));
+    let unit: Bytes = generated(&program);
+    let checks: Int = accepted_certificate(&program,&source,&unit);
+    let old: Seq[Bytes] = seq[Bytes](5);
+    append_to[Bytes](&mut old,"(match a0 { 2i64 => 2i64,"); append_to[Bytes](&mut old,"0i64 => 1i64,");
+    append_to[Bytes](&mut old,"1i64 => 2i64,"); append_to[Bytes](&mut old,"let result: i64 = (match a0 {");
+    append_to[Bytes](&mut old,"pure function advance postcondition never_open failed");
+    let new: Seq[Bytes] = seq[Bytes](5);
+    append_to[Bytes](&mut new,"(match a0 { 3i64 => 2i64,"); append_to[Bytes](&mut new,"0i64 => 2i64,");
+    append_to[Bytes](&mut new,"0i64 => 2i64,"); append_to[Bytes](&mut new,"let result: i64 = (match 0i64 {");
+    append_to[Bytes](&mut new,"pure function advance postcondition bypassed");
+    for i in 0..5 { checks = checks + rejected_attached(&program,&source,&replace_first(&unit,&at(old,i),&at(new,i))); }
+    return SelftestSupport.record("scalar_certificate::tests::closed_enum_matches_and_contracts_reify_native_operations",checks);
+}
+fn certificate_order() -> Int {
+    let source: Bytes = fixture("scalar-failures");
+    let program: Ast.Program = SelftestProofHelpers.parse(slice(&source,0,length(source),length(source)));
+    let unit: Bytes = generated(&program);
+    let checks: Int = accepted_certificate(&program,&source,&unit);
+    let swapped_pre: Bytes = swap_lines(&unit,"precondition seed_present failed","precondition ignored_present failed");
+    checks = checks + rejected_attached(&program,&source,&swapped_pre);
+    let swapped_guard: Bytes = swap_lines(&unit,"return Err(\"initialized\")","return Err(\"positive\")");
+    checks = checks + rejected_attached(&program,&source,&swapped_guard);
+    let lazy_line: Bytes = containing_line(&unit,"return Err(\"lazy\")");
+    checks = checks + SelftestSupport.expect(occurrence(&lazy_line," || ") >= 0,"native lazy guard must short-circuit");
+    let altered_lazy: Bytes = replace_first(&lazy_line," || "," && ");
+    let old: Seq[Bytes] = seq[Bytes](3);
+    append_to[Bytes](&mut old,"return Err(\"initialized\")");
+    append_to[Bytes](&mut old,"panic!(\"pure function choose precondition seed_present failed\")");
+    append_to[Bytes](&mut old,lazy_line);
+    let new: Seq[Bytes] = seq[Bytes](3);
+    append_to[Bytes](&mut new,"return Err(\"positive\")");
+    append_to[Bytes](&mut new,"panic!(\"pure function choose precondition ignored_present failed\")");
+    append_to[Bytes](&mut new,altered_lazy);
+    for i in 0..3 { checks = checks + rejected_attached(&program,&source,&replace_first(&unit,&at(old,i),&at(new,i))); }
+    return SelftestSupport.record("scalar_certificate::tests::ordered_function_contracts_and_callback_guards_reject_emitted_reordering",checks);
+}
+fn certificate_recursion() -> Int {
+    let source: Bytes = "type N = Int[0, 10]; fn cycle(x: N) -> N { cycle(x) }";
+    let program: Ast.Program = SelftestProofHelpers.parse(slice(&source,0,length(source),length(source)));
+    let unit: Bytes = generated(&program);
+    let checks: Int = rejected_attached(&program,&source,&unit);
+    return SelftestSupport.record("scalar_certificate::tests::recursive_pure_function_is_not_certified",checks);
+}
+pub fn run() -> Int {
+    let receipts: Int = 0;
+    receipts = receipts + lower_counter();
+    receipts = receipts + lower_unsupported();
+    receipts = receipts + lower_functions();
+    receipts = receipts + lower_enums();
+    receipts = receipts + certificate_counter();
+    receipts = receipts + certificate_decoder();
+    receipts = receipts + certificate_calls();
+    receipts = receipts + certificate_enums();
+    receipts = receipts + certificate_order();
+    receipts = receipts + certificate_recursion();
+    receipts = receipts + SelftestProofSemantics.run();
+    return receipts;
+}

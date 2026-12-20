@@ -1,0 +1,4 @@
+type Item = Int[0, 5];
+type Other = Int[0, 5];
+type Values = Seq[Item, 3];
+fn BadNominal(xs: Values, key: Other) -> Values { remove(xs, key) }

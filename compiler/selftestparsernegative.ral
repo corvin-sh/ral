@@ -1,0 +1,179 @@
+module SelftestParserNegative;
+import "compiler/ast.ral";
+import "compiler/parser.ral";
+import "compiler/selftestsupport.ral";
+import "compiler/selftestparserhelpers.ral";
+import "stdlib/buffers.ral";
+
+fn ownership() -> Int {
+    let sources: Seq[Bytes] = seq[Bytes](10);
+    append_to[Bytes](&mut sources,"table T { owned owner_id; }");
+    append_to[Bytes](&mut sources,"table T { owned by; }");
+    append_to[Bytes](&mut sources,"table T { owned by 1; }");
+    append_to[Bytes](&mut sources,"table T { owned by owner_id }");
+    append_to[Bytes](&mut sources,"table T { owned by owner_id; owned by other; }");
+    append_to[Bytes](&mut sources,"table T { owned by owner_id; owned by owner_id; }");
+    append_to[Bytes](&mut sources,"table T { owned by owner_id; owned: Bool; }");
+    append_to[Bytes](&mut sources,"table T { owned by owner_id; by: Bool; }");
+    append_to[Bytes](&mut sources,"fn owned() -> Bool { true }");
+    append_to[Bytes](&mut sources,"fn by() -> Bool { true }");
+    let checks: Int = 0;
+    for i in 0..length(sources) { checks = checks + SelftestParserHelpers.rejects(&at(sources,i)); }
+    match Parser.parse("table T {\n owned by owner_id;\n owned by owner_id;\n}") {
+        Result.Ok(_) => { return fail[Int]("duplicate owner parsed"); },
+        Result.Err(problem) => { checks = checks + SelftestSupport.expect(SelftestParserHelpers.diagnostic_line(&problem) == 3,"duplicate owner source location differs"); }
+    }
+    return SelftestSupport.record("parser::tests::malformed_or_duplicate_ownership_declarations_are_rejected",checks);
+}
+fn keyed() -> Int {
+    let sources: Seq[Bytes] = seq[Bytes](12);
+    append_to[Bytes](&mut sources,"table T { keyed apply() {} }");
+    append_to[Bytes](&mut sources,"table T { keyed keyed transition apply() {} }");
+    append_to[Bytes](&mut sources,"table T { transition keyed apply() {} }");
+    append_to[Bytes](&mut sources,"table T { keyed invariant valid: true; }");
+    append_to[Bytes](&mut sources,"table T { keyed value: Bool; }");
+    append_to[Bytes](&mut sources,"keyed table T { value: Bool; }");
+    append_to[Bytes](&mut sources,"table keyed { value: Bool; }");
+    append_to[Bytes](&mut sources,"fn keyed() -> Bool { true }");
+    append_to[Bytes](&mut sources,"table T { keyed: Bool; }");
+    append_to[Bytes](&mut sources,"table T { transition keyed() {} }");
+    append_to[Bytes](&mut sources,"table T { keyed transition apply(keyed: Bool) {} }");
+    append_to[Bytes](&mut sources,"table T { value: Bool; keyed transition apply() { set value = true; require late: true; } }");
+    let checks: Int = 0;
+    for i in 0..length(sources) { checks = checks + SelftestParserHelpers.rejects(&at(sources,i)); }
+    return SelftestSupport.record("parser::tests::malformed_keyed_modifiers_and_keyword_identifiers_are_rejected",checks);
+}
+fn boundaries() -> Int {
+    let program: Ast.Program = SelftestParserHelpers.parse("type N = Int[-9223372036854775808, 9223372036854775807];\nfn min() -> N { -9223372036854775808 }");
+    let checks: Int = SelftestSupport.expect(length(program.types) == 1 && length(program.functions) == 1 && SelftestParserHelpers.shape(&program,0) == 1,"i64 boundary declaration shape absent");
+    match at(program.types,0).shape {
+        Ast.TypeShape.Range(shape) => { checks = checks + SelftestSupport.expect(shape.min == -9223372036854775808 && shape.max == 9223372036854775807,"signed range boundaries differ"); },
+        Ast.TypeShape.Decimal(_) => {}, Ast.TypeShape.BigInt(_) => {}, Ast.TypeShape.Text(_) => {},
+        Ast.TypeShape.Bytes(_) => {}, Ast.TypeShape.Secret(_) => {}, Ast.TypeShape.Enum(_) => {},
+        Ast.TypeShape.Option(_) => {}, Ast.TypeShape.Result(_) => {}, Ast.TypeShape.Record(_) => {},
+        Ast.TypeShape.Collection(_) => {}, Ast.TypeShape.Variant(_) => {}
+    }
+    checks = checks + SelftestParserHelpers.integer(&program,at(program.functions,0).body.index,-9223372036854775808);
+    let values: Seq[Bytes] = seq[Bytes](3);
+    append_to[Bytes](&mut values,"9223372036854775808");
+    append_to[Bytes](&mut values,"-9223372036854775809");
+    append_to[Bytes](&mut values,"18446744073709551616");
+    for i in 0..length(values) {
+        let source: Bytes = bytes(100);
+        Buffers.append(&mut source,"// header\nfn f() -> N { ");
+        Buffers.append(&mut source,&at(values,i));
+        Buffers.append(&mut source," }");
+        match Parser.parse(source) {
+            Result.Ok(_) => { return fail[Int]("overflow expression parsed"); },
+            Result.Err(problem) => {
+                checks = checks + SelftestSupport.expect(SelftestParserHelpers.diagnostic_line(&problem) == 2,"overflow source location differs");
+            }
+        }
+        let bound: Bytes = bytes(100);
+        Buffers.append(&mut bound,"type N = Int["); Buffers.append(&mut bound,&at(values,i)); Buffers.append(&mut bound,", 0];");
+        checks = checks + SelftestParserHelpers.rejects(&bound);
+    }
+    return SelftestSupport.record("parser::tests::signed_i64_boundaries",checks);
+}
+fn unsupported() -> Int {
+    let sources: Seq[Bytes] = seq[Bytes](23);
+    append_to[Bytes](&mut sources,"fn f() -> Bool { true } trailing");
+    append_to[Bytes](&mut sources,"type N = Int[0, 1]; ;");
+    append_to[Bytes](&mut sources,"type N = Int[0, 1]");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { true; }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { true false }");
+    append_to[Bytes](&mut sources,"fn f() -> N { 12abc }");
+    append_to[Bytes](&mut sources,"fn f() -> N { 1 / 2 }");
+    append_to[Bytes](&mut sources,"fn f() -> N { 1.0 }");
+    append_to[Bytes](&mut sources,"fn f() -> N { [1, 2] }");
+    append_to[Bytes](&mut sources,"fn f() -> N { if true { 1 } }");
+    append_to[Bytes](&mut sources,"fn f() -> N { match s { _ => 1 } }");
+    append_to[Bytes](&mut sources,"fn f() -> N { match s { S.A => 1 S.B => 2 } }");
+    append_to[Bytes](&mut sources,"fn f() -> N { call(1,,2) }");
+    append_to[Bytes](&mut sources,"fn f() -> N { row }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { true & false }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { true | false }");
+    append_to[Bytes](&mut sources,"fn f() -> N { +1 }");
+    append_to[Bytes](&mut sources,"table T { x: N; transition change() { set x = 1; require late: true; } }");
+    append_to[Bytes](&mut sources,"table T { x: N;");
+    append_to[Bytes](&mut sources,"/* not a supported comment */");
+    append_to[Bytes](&mut sources,"enum S { A B }");
+    append_to[Bytes](&mut sources,"type N = Int[0, 1]; @");
+    append_to[Bytes](&mut sources,"fn café() -> Bool { true }");
+    let checks: Int = 0;
+    for i in 0..length(sources) { checks = checks + SelftestParserHelpers.rejects(&at(sources,i)); }
+    return SelftestSupport.record("parser::tests::malformed_and_unsupported_source_is_not_skipped",checks);
+}
+fn reserved() -> Int {
+    let names: Seq[Bytes] = seq[Bytes](21);
+    append_to[Bytes](&mut names,"type"); append_to[Bytes](&mut names,"enum"); append_to[Bytes](&mut names,"fn");
+    append_to[Bytes](&mut names,"table"); append_to[Bytes](&mut names,"invariant"); append_to[Bytes](&mut names,"transition");
+    append_to[Bytes](&mut names,"owned"); append_to[Bytes](&mut names,"by"); append_to[Bytes](&mut names,"require");
+    append_to[Bytes](&mut names,"set"); append_to[Bytes](&mut names,"if"); append_to[Bytes](&mut names,"else");
+    append_to[Bytes](&mut names,"match"); append_to[Bytes](&mut names,"true"); append_to[Bytes](&mut names,"false");
+    append_to[Bytes](&mut names,"row"); append_to[Bytes](&mut names,"Int"); append_to[Bytes](&mut names,"Bool");
+    append_to[Bytes](&mut names,"Option"); append_to[Bytes](&mut names,"Result");
+    let checks: Int = 0;
+    for i in 0..length(names) {
+        let a: Bytes = bytes(100); Buffers.append(&mut a,"type "); Buffers.append(&mut a,&at(names,i)); Buffers.append(&mut a," = Int[0, 1];");
+        checks = checks + SelftestParserHelpers.rejects(&a);
+        let b: Bytes = bytes(100); Buffers.append(&mut b,"enum E { "); Buffers.append(&mut b,&at(names,i)); Buffers.append(&mut b," }");
+        checks = checks + SelftestParserHelpers.rejects(&b);
+        let c: Bytes = bytes(100); Buffers.append(&mut c,"fn f("); Buffers.append(&mut c,&at(names,i)); Buffers.append(&mut c,": Bool) -> Bool { true }");
+        checks = checks + SelftestParserHelpers.rejects(&c);
+        let d: Bytes = bytes(100); Buffers.append(&mut d,"table T { "); Buffers.append(&mut d,&at(names,i)); Buffers.append(&mut d,": Bool; }");
+        checks = checks + SelftestParserHelpers.rejects(&d);
+    }
+    match Parser.parse("// ignored @ 😀\r\ntype N = Int[0, 1];\r\nfn f() -> N {\n @\n}") {
+        Result.Ok(_) => { return fail[Int]("invalid Unicode test body parsed"); },
+        Result.Err(problem) => { checks = checks + SelftestSupport.expect(SelftestParserHelpers.diagnostic_line(&problem) == 4,"CRLF/UTF8 source location differs"); }
+    }
+    match Parser.parse("fn f() -> Bool {\n true\n") {
+        Result.Ok(_) => { return fail[Int]("unterminated function parsed"); },
+        Result.Err(problem) => { checks = checks + SelftestSupport.expect(SelftestParserHelpers.diagnostic_line(&problem) == 3,"unterminated expression source location differs"); }
+    }
+    return SelftestSupport.record("parser::tests::reserved_names_and_line_diagnostics",checks);
+}
+fn sum_syntax() -> Int {
+    let sources: Seq[Bytes] = seq[Bytes](11);
+    append_to[Bytes](&mut sources,"type Maybe = Option[];");
+    append_to[Bytes](&mut sources,"type Maybe = Option[Bool, Bool];");
+    append_to[Bytes](&mut sources,"type Checked = Result[Bool];");
+    append_to[Bytes](&mut sources,"type Checked = Result[Bool, Bool, Bool];");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { M.Some(1, 2) }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { M.Some() }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { match m { M.Some(x, y) => true } }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { match m { M.Some() => true } }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { match m { M.Some(row) => true } }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { match m { M.Some(_) => true } }");
+    append_to[Bytes](&mut sources,"fn f() -> Bool { match m { M.Some(Option) => true } }");
+    let checks: Int = 0;
+    for i in 0..length(sources) { checks = checks + SelftestParserHelpers.rejects(&at(sources,i)); }
+    return SelftestSupport.record("parser::tests::sum_syntax_rejects_malformed_arity_and_pattern_binders",checks);
+}
+fn semantic_responsibility() -> Int {
+    let program: Ast.Program = SelftestParserHelpers.body("match unknown { S.A => 1, S.A => 2 }");
+    let checks: Int = SelftestSupport.expect(SelftestParserHelpers.kind(&program,at(program.functions,0).body.index) == 25,"duplicate-arm body is not a match");
+    match at(program.exprs,at(program.functions,0).body.index).kind {
+        Ast.ExprKind.Match(value) => {
+            checks = checks + SelftestSupport.expect(length(value.arms) == 2,"duplicate match arms were discarded");
+            let first: Bytes = Ast.text(&program,&at(value.arms,0).case_name,8);
+            let second: Bytes = Ast.text(&program,&at(value.arms,1).case_name,8);
+            checks = checks + SelftestSupport.expect(equal(&first,&second),"duplicate enum cases not preserved");
+        },
+        Ast.ExprKind.Integer(_) => {}, Ast.ExprKind.Boolean(_) => {}, Ast.ExprKind.Variable(_) => {},
+        Ast.ExprKind.Construct(_) => {}, Ast.ExprKind.Negative(_) => {}, Ast.ExprKind.Not(_) => {},
+        Ast.ExprKind.Record(_) => {}, Ast.ExprKind.Member(_) => {}, Ast.ExprKind.Convert(_) => {},
+        Ast.ExprKind.Narrow(_) => {}, Ast.ExprKind.Decimal(_) => {}, Ast.ExprKind.BigInt(_) => {},
+        Ast.ExprKind.Rescale(_) => {}, Ast.ExprKind.Round(_) => {}, Ast.ExprKind.Multiply(_) => {},
+        Ast.ExprKind.Divide(_) => {}, Ast.ExprKind.Text(_) => {}, Ast.ExprKind.BytesLiteral(_) => {},
+        Ast.ExprKind.Collection(_) => {}, Ast.ExprKind.CollectionOp(_) => {}, Ast.ExprKind.Length(_) => {},
+        Ast.ExprKind.Binary(_) => {}, Ast.ExprKind.Call(_) => {}, Ast.ExprKind.If(_) => {}
+    }
+    let unchecked: Ast.Program = SelftestParserHelpers.parse("type N = Int[10, 0]; type N = Int[0, 1]; fn f(x: Unknown, x: Bool) -> Missing { x * x }");
+    checks = checks + SelftestSupport.expect(length(unchecked.types) == 2 && length(unchecked.functions) == 1,"parser performed semantic rejection");
+    return SelftestSupport.record("parser::tests::semantic_rejections_remain_verifier_responsibility",checks);
+}
+pub fn run() -> Int {
+    return ownership() + keyed() + boundaries() + unsupported() + reserved() + sum_syntax() + semantic_responsibility();
+}

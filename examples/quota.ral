@@ -1,0 +1,27 @@
+// Prepaid usage quota: every successful keyed consume moves units from
+// available to consumed. Retrying the same request cannot spend twice.
+type Units = Int[0, 1000000];
+type Owner = Int[1, 1000000];
+enum Status { Active, Suspended }
+
+table Quota {
+  available: Units;
+  consumed: Units;
+  capacity: Units;
+  owner_id: Owner;
+  status: Status;
+  owned by owner_id;
+  invariant conservation: row.available + row.consumed == row.capacity;
+
+  keyed transition consume(units: Units) {
+    require active: row.status == Status.Active;
+    require positive: units > 0;
+    require enough: units <= row.available;
+    set available = row.available - units;
+    set consumed = row.consumed + units;
+  }
+
+  transition suspend() {
+    set status = Status.Suspended;
+  }
+}

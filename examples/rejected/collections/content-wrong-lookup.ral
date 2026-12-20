@@ -1,0 +1,12 @@
+type Key = Int[0, 3];
+type Amount = Int[-4, 4];
+type Index = Map[Key, Amount, 3];
+type MaybeAmount = Option[Amount];
+fn Incorrect(source: Index, key: Key) -> MaybeAmount {
+    // A valid key can be absent, so this is not a universal postcondition.
+    ensure present: match result {
+        MaybeAmount.None => false,
+        MaybeAmount.Some(value) => true
+    };
+    find[MaybeAmount](source, key)
+}

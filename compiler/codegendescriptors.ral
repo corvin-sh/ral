@@ -1,0 +1,729 @@
+module CodegenDescriptors;
+import "compiler/ast.ral";
+import "compiler/codegentypes.ral";
+import "stdlib/buffers.ral";
+
+fn raw(out: &mut Bytes, text: &Bytes) -> Int { return Buffers.append(&mut out,text); }
+fn num(out: &mut Bytes, n: Int) -> Int { return CodegenTypes.add_number(&mut out,n); }
+fn add_name(program: &Ast.Program, out: &mut Bytes, span: &Ast.Span) -> Int {
+    let text: Bytes = Ast.text(program,span,length(program.source));
+    return raw(&mut out,&text);
+}
+fn quoted(program: &Ast.Program, out: &mut Bytes, span: &Ast.Span) -> Int {
+    return CodegenTypes.quote(program,&mut out,span);
+}
+fn boolean(out: &mut Bytes, value: Bool) -> Int {
+    if value {return raw(&mut out,"true");} else {return raw(&mut out,"false");}
+}
+fn number_option(out: &mut Bytes, value: &Option[Int]) -> Int {
+    match value {
+        Option.None => {raw(&mut out,"None");},
+        Option.Some(n) => {raw(&mut out,"Some(");num(&mut out,n);raw(&mut out,")");}
+    }
+    return 0;
+}
+fn string_option(program: &Ast.Program, out: &mut Bytes, value: &Option[Ast.Span]) -> Int {
+    match value {
+        Option.None => {raw(&mut out,"None");},
+        Option.Some(span) => {raw(&mut out,"Some(");quoted(program,&mut out,span);raw(&mut out,")");}
+    }
+    return 0;
+}
+fn roles(out: &mut Bytes, values: &Seq[Int]) -> Int {
+    raw(&mut out,"&[");
+    for i in 0..length(values) {
+        if i>0 {raw(&mut out,", ");}
+        num(&mut out,at(values,i));
+    }
+    return raw(&mut out,"]");
+}
+fn names(program: &Ast.Program, out: &mut Bytes, values: &Seq[Ast.Span]) -> Int {
+    raw(&mut out,"&[");
+    for i in 0..length(values) {
+        if i>0 {raw(&mut out,", ");}
+        quoted(program,&mut out,&at(values,i));
+    }
+    return raw(&mut out,"]");
+}
+fn field(program: &Ast.Program, out: &mut Bytes, item: &Ast.Field) -> Result[Int,Bytes] {
+    match CodegenTypes.field(program,item) {
+        Result.Ok(text) => {raw(&mut out,&text);return ok[Int,Bytes](0);},
+        Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+}
+fn synthetic_field(program: &Ast.Program, out: &mut Bytes, label: &Bytes, ty: &Ast.Span) -> Result[Int,Bytes] {
+    raw(&mut out,"Field { name: ");
+    let escaped: Bytes = Buffers.quote_rust(label,length(label)*4+16);
+    raw(&mut out,&escaped);
+    raw(&mut out,", kind: ");
+    match CodegenTypes.kind(program,ty) {
+        Result.Ok(shape) => {raw(&mut out,&shape);},
+        Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+    raw(&mut out," }");return ok[Int,Bytes](0);
+}
+fn fields(program: &Ast.Program, out: &mut Bytes, values: &Seq[Ast.Field]) -> Result[Int,Bytes] {
+    for i in 0..length(values) {
+        match field(program,&mut out,&at(values,i)) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,",\n");
+    }
+    return ok[Int,Bytes](0);
+}
+fn table_index(program: &Ast.Program, name: &Ast.Span) -> Result[Int,Bytes] {
+    for i in 0..length(program.tables) {
+        if CodegenTypes.equal_name(program,name,&at(program.tables,i).name) {return ok[Int,Bytes](i);}
+    }
+    let error: Bytes = bytes(8192);raw(&mut error,"unknown table ");add_name(program,&mut error,name);
+    raw(&mut error," during lowering");return err[Int,Bytes](error);
+}
+fn field_index(program: &Ast.Program, fields: &Seq[Ast.Field], name: &Ast.Span) -> Result[Int,Bytes] {
+    for i in 0..length(fields) {
+        if CodegenTypes.equal_name(program,name,&at(fields,i).name) {return ok[Int,Bytes](i);}
+    }
+    let error: Bytes = bytes(8192);raw(&mut error,"unknown field ");add_name(program,&mut error,name);
+    raw(&mut error," during lowering");return err[Int,Bytes](error);
+}
+fn transition_index(program: &Ast.Program, transitions: &Seq[Ast.Transition], name: &Ast.Span) -> Result[Int,Bytes] {
+    for i in 0..length(transitions) {
+        if CodegenTypes.equal_name(program,name,&at(transitions,i).name) {return ok[Int,Bytes](i);}
+    }
+    let error: Bytes = bytes(8192);raw(&mut error,"unknown transition ");add_name(program,&mut error,name);
+    raw(&mut error," during lowering");return err[Int,Bytes](error);
+}
+fn optional_field_index(program: &Ast.Program, out: &mut Bytes, fields: &Seq[Ast.Field], name: &Option[Ast.Span]) -> Result[Int,Bytes] {
+    match name {
+        Option.None => {raw(&mut out,"None");},
+        Option.Some(value) => {
+            let index: Int = -1;
+            match field_index(program,fields,value) {
+                Result.Ok(n) => {index=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+            raw(&mut out,"Some(");num(&mut out,index);raw(&mut out,")");
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+fn keys(program: &Ast.Program, out: &mut Bytes, values: &Seq[Seq[Ast.Span]]) -> Int {
+    for i in 0..length(values) {
+        raw(&mut out,"ral_runtime::relational::Key { fields: ");
+        names(program,&mut out,&at(values,i));raw(&mut out," },\n");
+    }
+    return 0;
+}
+fn foreign_keys(program: &Ast.Program, out: &mut Bytes, values: &Seq[Ast.ForeignKey]) -> Int {
+    for i in 0..length(values) {
+        raw(&mut out,"ral_runtime::relational::ForeignKey { fields: ");
+        names(program,&mut out,&at(values,i).fields);
+        raw(&mut out,", target: ");quoted(program,&mut out,&at(values,i).target);
+        raw(&mut out,", target_fields: ");names(program,&mut out,&at(values,i).target_fields);
+        raw(&mut out," },\n");
+    }
+    return 0;
+}
+fn policies(program: &Ast.Program, out: &mut Bytes, values: &Seq[Ast.AccessRule], fields: &Seq[Ast.Field]) -> Result[Int,Bytes] {
+    for i in 0..length(values) {
+        raw(&mut out,"Policy { action: ");quoted(program,&mut out,&at(values,i).action);
+        raw(&mut out,", role: ");num(&mut out,at(values,i).role);raw(&mut out,", attribute: ");
+        match at(values,i).attribute {
+            Option.None => {raw(&mut out,"None");},
+            Option.Some(attribute) => {
+                let index: Int = -1;
+                match field_index(program,fields,&attribute.name) {
+                    Result.Ok(n) => {index=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+                }
+                raw(&mut out,"Some((");num(&mut out,index);raw(&mut out,", ");num(&mut out,attribute.value);raw(&mut out,"))");
+            }
+        }
+        raw(&mut out," },\n");
+    }
+    return ok[Int,Bytes](0);
+}
+fn schema_part(program: &Ast.Program, out: &mut Bytes, item: &Ast.Field) -> Result[Int,Bytes] {
+    add_name(program,&mut out,&item.name);raw(&mut out,":");
+    add_name(program,&mut out,&item.ty);raw(&mut out,":");
+    match CodegenTypes.kind(program,&item.ty) {
+        Result.Ok(shape) => {raw(&mut out,&shape);},Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+    return ok[Int,Bytes](0);
+}
+fn schema_id(program: &Ast.Program, table: &Ast.Table, params: &Seq[Ast.Field]) -> Result[Bytes,Bytes] {
+    let out: Bytes = bytes(1048576);raw(&mut out,"row:");
+    for i in 0..length(table.fields) {
+        if i>0 {raw(&mut out,"|");}
+        match schema_part(program,&mut out,&at(table.fields,i)) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Bytes,Bytes](problem);}
+        }
+    }
+    raw(&mut out,"|");
+    for i in 0..length(params) {
+        match schema_part(program,&mut out,&at(params,i)) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Bytes,Bytes](problem);}
+        }
+        raw(&mut out,"|");
+    }
+    return ok[Bytes,Bytes](out);
+}
+fn route_format(program: &Ast.Program, out: &mut Bytes, format: &Ast.Span) -> Result[Int,Bytes] {
+    if CodegenTypes.is_name(program,format,"json") {raw(&mut out,"Json");}
+    else if CodegenTypes.is_name(program,format,"form") {raw(&mut out,"Form");}
+    else if CodegenTypes.is_name(program,format,"cbor") {raw(&mut out,"Cbor");}
+    else if CodegenTypes.is_name(program,format,"multipart") {raw(&mut out,"Multipart");}
+    else if CodegenTypes.is_name(program,format,"base64_cbor") {raw(&mut out,"Base64Cbor");}
+    else {
+        let error: Bytes = bytes(8192);raw(&mut error,"unknown wire format ");add_name(program,&mut error,format);
+        return err[Int,Bytes](error);
+    }
+    return ok[Int,Bytes](0);
+}
+fn table_item(program: &Ast.Program, out: &mut Bytes, table: &Ast.Table, ti: Int) -> Result[Int,Bytes] {
+        raw(&mut out,"Table { name: ");quoted(program,&mut out,&table.name);
+        raw(&mut out,", owner: ");
+        match optional_field_index(program,&mut out,&table.fields,&table.owner) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,", tenant: ");
+        match optional_field_index(program,&mut out,&table.fields,&table.tenant) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,", policies: &[\n");
+        match policies(program,&mut out,&table.policies,&table.fields) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"], fields: &[\n");
+        match fields(program,&mut out,&table.fields) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        let typed: Bool = false;
+        if length(table.invariants)>0 || length(table.transitions)>0 {
+            match CodegenTypes.typed_table(program,table) {
+                Result.Ok(value) => {typed=value;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+        }
+        raw(&mut out,"], invariants: &[\n");
+        for ri in 0..length(table.invariants) {
+            raw(&mut out,"Rule { name: ");quoted(program,&mut out,&at(table.invariants,ri).name);
+            raw(&mut out,", check: Check::");if typed {raw(&mut out,"Typed");} else {raw(&mut out,"Scalar");}
+            raw(&mut out,"(rule_");num(&mut out,ti);raw(&mut out,"_");num(&mut out,ri);raw(&mut out,") },\n");
+        }
+        raw(&mut out,"], transitions: &[\n");
+        for ai in 0..length(table.transitions) {
+            raw(&mut out,"Transition { name: ");quoted(program,&mut out,&at(table.transitions,ai).name);
+            raw(&mut out,", keyed: ");boolean(&mut out,at(table.transitions,ai).keyed);
+            raw(&mut out,", fence: ");string_option(program,&mut out,&at(table.transitions,ai).fence);
+            raw(&mut out,", params: &[\n");
+            match fields(program,&mut out,&at(table.transitions,ai).params) {
+                Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+            raw(&mut out,"], apply: Apply::");if typed {raw(&mut out,"Typed");} else {raw(&mut out,"Scalar");}
+            raw(&mut out,"(action_");num(&mut out,ti);raw(&mut out,"_");num(&mut out,ai);raw(&mut out,") },\n");
+        }
+    raw(&mut out,"] },\n");
+    return ok[Int,Bytes](0);
+}
+fn table_descriptors(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static TABLES: &[Table] = &[\n");
+    for ti in 0..length(program.tables) {
+        match table_item(program,&mut out,&at(program.tables,ti),ti) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+fn multi_descriptors(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static MULTI: &[MultiTransition] = &[\n");
+    for mi in 0..length(program.transactions) {
+        raw(&mut out,"MultiTransition { name: ");quoted(program,&mut out,&at(program.transactions,mi).name);
+        raw(&mut out,", keyed: ");boolean(&mut out,at(program.transactions,mi).keyed);raw(&mut out,", rows: &[\n");
+        for r in 0..length(at(program.transactions,mi).rows) {
+            let index: Int = -1;
+            match table_index(program,&at(at(program.transactions,mi).rows,r).table) {
+                Result.Ok(n) => {index=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+            raw(&mut out,"RowBinding { name: ");quoted(program,&mut out,&at(at(program.transactions,mi).rows,r).name);
+            raw(&mut out,", table: ");num(&mut out,index);raw(&mut out," },\n");
+        }
+        raw(&mut out,"], params: &[\n");
+        match fields(program,&mut out,&at(program.transactions,mi).params) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"], apply: multi_");num(&mut out,mi);raw(&mut out," },\n");
+    }
+    return ok[Int,Bytes](raw(&mut out,"];\n"));
+}
+fn catalog(program: &Ast.Program, out: &mut Bytes) -> Int {
+    raw(&mut out,"static CATALOG: ral_runtime::relational::Catalog<'static> = ral_runtime::relational::Catalog { tables: &[\n");
+    let relational: Bool = length(program.queries)>0;
+    for ti in 0..length(program.tables) {
+        match at(program.tables,ti).version {Option.Some(n) => {relational=true;},Option.None => {}}
+        if length(at(program.tables,ti).uniques)>0 || length(at(program.tables,ti).indexes)>0 || length(at(program.tables,ti).foreign_keys)>0 {relational=true;}
+    }
+    if relational {
+        for ti in 0..length(program.tables) {
+            raw(&mut out,"ral_runtime::relational::TableSchema { name: ");quoted(program,&mut out,&at(program.tables,ti).name);
+            raw(&mut out,", version: ");
+            match at(program.tables,ti).version {Option.Some(n) => {num(&mut out,n);},Option.None => {raw(&mut out,"0");}}
+            raw(&mut out,", uniques: &[\n");keys(program,&mut out,&at(program.tables,ti).uniques);
+            raw(&mut out,"], indexes: &[\n");keys(program,&mut out,&at(program.tables,ti).indexes);
+            raw(&mut out,"], foreign_keys: &[\n");foreign_keys(program,&mut out,&at(program.tables,ti).foreign_keys);
+            raw(&mut out,"] },\n");
+        }
+    }
+    return raw(&mut out,"] };\n");
+}
+fn query_item(program: &Ast.Program, out: &mut Bytes, query: &Ast.QueryDecl) -> Result[Int,Bytes] {
+        raw(&mut out,"ral_runtime::relational::QuerySpec { name: ");quoted(program,&mut out,&query.name);
+        raw(&mut out,", table: ");quoted(program,&mut out,&query.table);
+        raw(&mut out,", join: ");string_option(program,&mut out,&query.join);
+        raw(&mut out,", filters: ");names(program,&mut out,&query.filters);
+        raw(&mut out,", project: ");names(program,&mut out,&query.project);
+        raw(&mut out,", order: ");names(program,&mut out,&query.order);
+        raw(&mut out,", limit: ");num(&mut out,query.limit);
+        raw(&mut out,", cardinality: ral_runtime::relational::Cardinality::");
+        if query.cardinality==1 {raw(&mut out,"Many");}
+        else if query.cardinality==2 {raw(&mut out,"Optional");}
+        else if query.cardinality==3 {raw(&mut out,"One");}
+        else {return err[Int,Bytes]("unknown query cardinality during lowering");}
+        raw(&mut out,", aggregate: ");
+        match query.aggregate {
+            Option.None => {raw(&mut out,"None");},
+            Option.Some(aggregate) => {
+                if aggregate.count {raw(&mut out,"Some(ral_runtime::relational::QueryAggregate::Count)");}
+                else {
+                    match aggregate.column {
+                        Option.Some(column) => {
+                            raw(&mut out,"Some(ral_runtime::relational::QueryAggregate::Sum(");
+                            quoted(program,&mut out,column);raw(&mut out,"))");
+                        },
+                        Option.None => {return err[Int,Bytes]("missing sum column during lowering");}
+                    }
+                }
+            }
+        }
+        raw(&mut out," },\n");
+    return ok[Int,Bytes](0);
+}
+fn queries(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static QUERIES: &[ral_runtime::relational::QuerySpec] = &[\n");
+    for i in 0..length(program.queries) {
+        match query_item(program,&mut out,&at(program.queries,i)) {
+            Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+        }
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+fn route_item(program: &Ast.Program, out: &mut Bytes, route: &Ast.Route,
+              table: &Ast.Table, params: &Seq[Ast.Field]) -> Result[Int,Bytes] {
+    let schema: Bytes = bytes(0);
+    match schema_id(program,table,params) {
+        Result.Ok(value) => {schema=value;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+    raw(&mut out,"Route { name: ");quoted(program,&mut out,&route.name);
+    raw(&mut out,", table: ");quoted(program,&mut out,&route.table);
+    raw(&mut out,", transition: ");string_option(program,&mut out,&route.transition);
+    raw(&mut out,", method: ");quoted(program,&mut out,&route.method);
+    raw(&mut out,", version: ");num(&mut out,route.version);
+    raw(&mut out,", schema_id: ");
+    let escaped: Bytes = Buffers.quote_rust(&schema,length(schema)*4+16);raw(&mut out,&escaped);
+    raw(&mut out,", format: WireFormat::");
+    match route_format(program,&mut out,&route.format) {
+        Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+    raw(&mut out,", body_limit: ");num(&mut out,route.body_limit);
+    raw(&mut out,", stream: ");boolean(&mut out,route.stream);
+    raw(&mut out,", body: &[\n");
+    for p in 0..length(params) {
+        let omitted: Bool = false;
+        for q in 0..length(route.query) {
+            if CodegenTypes.equal_name(program,&at(params,p).name,&at(route.query,q).name) {omitted=true;}
+        }
+        for h in 0..length(route.headers) {
+            if CodegenTypes.equal_name(program,&at(params,p).name,&at(route.headers,h).name) {omitted=true;}
+        }
+        if !omitted {
+            match field(program,&mut out,&at(params,p)) {
+                Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+            raw(&mut out,",\n");
+        }
+    }
+    raw(&mut out,"], query: &[\n");
+    match fields(program,&mut out,&route.query) {
+        Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+    raw(&mut out,"], headers: &[\n");
+    match fields(program,&mut out,&route.headers) {
+        Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+    raw(&mut out,"] },\n");
+    return ok[Int,Bytes](0);
+}
+fn routes(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static ROUTES: &[Route] = &[\n");
+    for i in 0..length(program.routes) {
+        let ti: Int = -1;
+        match table_index(program,&at(program.routes,i).table) {
+            Result.Ok(index) => {ti=index;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        if CodegenTypes.is_name(program,&at(program.routes,i).method,"GET") {
+            let empty: Seq[Ast.Field] = seq[Ast.Field](0);
+            match route_item(program,&mut out,&at(program.routes,i),&at(program.tables,ti),&empty) {
+                Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+        } else {
+            match at(program.routes,i).transition {
+                Option.Some(transition) => {
+                    let ai: Int = -1;
+                    match transition_index(program,&at(program.tables,ti).transitions,transition) {
+                        Result.Ok(index) => {ai=index;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+                    }
+                    match route_item(program,&mut out,&at(program.routes,i),&at(program.tables,ti),
+                                     &at(at(program.tables,ti).transitions,ai).params) {
+                        Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+                    }
+                },
+                Option.None => {
+                    match route_item(program,&mut out,&at(program.routes,i),&at(program.tables,ti),
+                                     &at(program.tables,ti).fields) {
+                        Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+                    }
+                }
+            }
+        }
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+fn client_item(program: &Ast.Program, out: &mut Bytes, client: &Ast.HttpClient) -> Result[Int,Bytes] {
+        raw(&mut out,"ral_runtime::ClientSpec { name: ");quoted(program,&mut out,&client.name);
+        raw(&mut out,", host: ");quoted(program,&mut out,&client.host);
+        raw(&mut out,", port: ");num(&mut out,client.port);
+        raw(&mut out,", timeout_ms: ");num(&mut out,client.timeout_ms);
+        raw(&mut out,", tls: ");boolean(&mut out,client.tls);
+        raw(&mut out,", path: ");quoted(program,&mut out,&client.path);
+        raw(&mut out,", method: ");quoted(program,&mut out,&client.method);
+        raw(&mut out,", readiness_path: ");string_option(program,&mut out,&client.readiness_path);
+        raw(&mut out,", allowed_roles: ");roles(&mut out,&client.allowed_roles);
+        raw(&mut out,", request: &[\n");
+        match fields(program,&mut out,&client.request) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"], response: &[\n");
+        match fields(program,&mut out,&client.response) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"] },\n");
+    return ok[Int,Bytes](0);
+}
+fn clients(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static CLIENTS: &[ral_runtime::ClientSpec] = &[\n");
+    for i in 0..length(program.clients) {
+        match client_item(program,&mut out,&at(program.clients,i)) {
+            Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+        }
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+fn stores(program: &Ast.Program, out: &mut Bytes) -> Int {
+    raw(&mut out,"static STORES: &[ObjectStore] = &[\n");
+    for i in 0..length(program.stores) {
+        raw(&mut out,"ObjectStore { name: ");quoted(program,&mut out,&at(program.stores,i).name);
+        raw(&mut out,", max_bytes: ");num(&mut out,at(program.stores,i).max_bytes);
+        raw(&mut out,", quota_bytes: ");num(&mut out,at(program.stores,i).quota_bytes);
+        raw(&mut out,", read_roles: ");roles(&mut out,&at(program.stores,i).read_roles);
+        raw(&mut out,", write_roles: ");roles(&mut out,&at(program.stores,i).write_roles);
+        raw(&mut out," },\n");
+    }
+    return raw(&mut out,"];\n");
+}
+fn queues(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static QUEUES: &[Queue] = &[\n");
+    for i in 0..length(program.queues) {
+        let ti: Int = -1;let ai: Int = -1;
+        match table_index(program,&at(program.queues,i).table) {
+            Result.Ok(n) => {ti=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        match transition_index(program,&at(program.tables,ti).transitions,&at(program.queues,i).effect) {
+            Result.Ok(n) => {ai=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"Queue { name: ");quoted(program,&mut out,&at(program.queues,i).name);
+        raw(&mut out,", payload: ");
+        match synthetic_field(program,&mut out,"payload",&at(program.queues,i).message) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,", version: ");num(&mut out,at(program.queues,i).version);
+        raw(&mut out,"i64, max_attempts: ");num(&mut out,at(program.queues,i).attempts);
+        raw(&mut out,"i64, effect: WorkEffect { table: ");num(&mut out,ti);
+        raw(&mut out,", transition: ");num(&mut out,ai);
+        raw(&mut out,", audited: ");boolean(&mut out,at(program.tables,ti).audit);
+        raw(&mut out," } },\n");
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+fn jobs(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static JOBS: &[Job] = &[\n");
+    for i in 0..length(program.jobs) {
+        let ti: Int = -1;let ai: Int = -1;
+        match table_index(program,&at(program.jobs,i).table) {
+            Result.Ok(n) => {ti=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        match transition_index(program,&at(program.tables,ti).transitions,&at(program.jobs,i).effect) {
+            Result.Ok(n) => {ai=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"Job { name: ");quoted(program,&mut out,&at(program.jobs,i).name);
+        raw(&mut out,", checkpoint: ");
+        match synthetic_field(program,&mut out,"checkpoint",&at(program.jobs,i).checkpoint) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,", max_attempts: ");num(&mut out,at(program.jobs,i).attempts);
+        raw(&mut out,"i64, period_ms: ");number_option(&mut out,&at(program.jobs,i).period_ms);
+        raw(&mut out,", effect: WorkEffect { table: ");num(&mut out,ti);
+        raw(&mut out,", transition: ");num(&mut out,ai);
+        raw(&mut out,", audited: ");boolean(&mut out,at(program.tables,ti).audit);
+        raw(&mut out," }, compensation: ");
+        match at(program.jobs,i).compensate {
+            Option.None => {raw(&mut out,"None");},
+            Option.Some(compensate) => {
+                let ci: Int = -1;
+                match transition_index(program,&at(program.tables,ti).transitions,compensate) {
+                    Result.Ok(n) => {ci=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+                }
+                raw(&mut out,"Some(WorkEffect { table: ");num(&mut out,ti);
+                raw(&mut out,", transition: ");num(&mut out,ci);
+                raw(&mut out,", audited: ");boolean(&mut out,at(program.tables,ti).audit);
+                raw(&mut out," })");
+            }
+        }
+        raw(&mut out," },\n");
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+fn coordinators(program: &Ast.Program, out: &mut Bytes) -> Int {
+    raw(&mut out,"static COORDINATORS: &[ral_runtime::coordination::Descriptor] = &[\n");
+    for i in 0..length(program.coordinators) {
+        raw(&mut out,"ral_runtime::coordination::Descriptor { name: ");
+        quoted(program,&mut out,&at(program.coordinators,i).name);
+        raw(&mut out,", allowed_roles: ");roles(&mut out,&at(program.coordinators,i).allowed_roles);
+        raw(&mut out," },\n");
+    }
+    return raw(&mut out,"];\n");
+}
+fn enum_case_ordinals(program: &Ast.Program, out: &mut Bytes, mapping: &Ast.MigrationMapping,
+                      field_type: &Ast.Span) -> Result[Int,Bytes] {
+    match mapping.cases {
+        Option.None => {raw(&mut out,"&[]");},
+        Option.Some(cases) => {
+            let type_index: Int = -1;
+            match CodegenTypes.index_of(program,field_type) {
+                Result.Ok(n) => {type_index=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+            match at(program.types,type_index).shape {
+                Ast.TypeShape.Enum(variants) => {
+                    raw(&mut out,"&[");
+                    for c in 0..length(cases) {
+                        if c>0 {raw(&mut out,", ");} 
+                        let index: Int = -1;
+                        for v in 0..length(variants) {
+                            if CodegenTypes.equal_name(program,&at(cases,c).second,&at(variants,v)) {index=v;break;}
+                        }
+                        if index<0 {return err[Int,Bytes]("unknown mapped enum case during lowering");}
+                        num(&mut out,index);raw(&mut out,"i64");
+                    }
+                    raw(&mut out,"]");
+                },
+                Ast.TypeShape.Range(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Decimal(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.BigInt(bits)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Text(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Bytes(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Secret(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Option(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Result(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Record(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Collection(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");},
+                Ast.TypeShape.Variant(shape)=>{return err[Int,Bytes]("non-enum conversion during lowering");}
+            }
+        }
+    }
+    return ok[Int,Bytes](0);
+}
+fn evolution_item(program: &Ast.Program, out: &mut Bytes, evolution: &Ast.Evolution) -> Result[Int,Bytes] {
+        raw(&mut out,"ral_runtime::evolution::Evolution { table: ");
+        quoted(program,&mut out,&evolution.table);
+        raw(&mut out,", previous_owner: ");
+        match optional_field_index(program,&mut out,&evolution.previous,&evolution.previous_owner) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,", previous_tenant: ");
+        match optional_field_index(program,&mut out,&evolution.previous,&evolution.previous_tenant) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,", previous_version: ");number_option(&mut out,&evolution.previous_version);
+        raw(&mut out,", previous: &[\n");
+        match fields(program,&mut out,&evolution.previous) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"], previous_policies: &[\n");
+        match policies(program,&mut out,&evolution.previous_policies,&evolution.previous) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"], previous_uniques: &[\n");
+        keys(program,&mut out,&evolution.previous_uniques);
+        raw(&mut out,"], previous_indexes: &[\n");
+        keys(program,&mut out,&evolution.previous_indexes);
+        raw(&mut out,"], previous_foreign_keys: &[\n");
+        foreign_keys(program,&mut out,&evolution.previous_foreign_keys);
+        raw(&mut out,"], mappings: &[\n");
+        let ti: Int = -1;
+        match table_index(program,&evolution.table) {
+            Result.Ok(n) => {ti=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        for m in 0..length(evolution.mappings) {
+            let source: Int = -1;let target: Int = -1;
+            match field_index(program,&evolution.previous,&at(evolution.mappings,m).source) {
+                Result.Ok(n) => {source=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+            match field_index(program,&at(program.tables,ti).fields,&at(evolution.mappings,m).target) {
+                Result.Ok(n) => {target=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+            raw(&mut out,"ral_runtime::evolution::Mapping { source: ");
+            num(&mut out,source);raw(&mut out,", target: ");num(&mut out,target);
+            raw(&mut out,", enum_cases: ");
+            match enum_case_ordinals(program,&mut out,&at(evolution.mappings,m),&at(at(program.tables,ti).fields,target).ty) {
+                Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+            }
+            raw(&mut out," },\n");
+        }
+        raw(&mut out,"] },\n");
+    return ok[Int,Bytes](0);
+}
+fn evolutions(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static EVOLUTIONS: &[ral_runtime::evolution::Evolution] = &[\n");
+    for i in 0..length(program.evolutions) {
+        match evolution_item(program,&mut out,&at(program.evolutions,i)) {
+            Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+        }
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+fn retentions(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static RETENTIONS: &[ral_runtime::evolution::Retention] = &[\n");
+    for i in 0..length(program.retentions) {
+        let ti: Int = -1;let expires: Int = -1;let hold: Int = -1;
+        match table_index(program,&at(program.retentions,i).table) {
+            Result.Ok(n) => {ti=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        match field_index(program,&at(program.tables,ti).fields,&at(program.retentions,i).expires) {
+            Result.Ok(n) => {expires=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        match field_index(program,&at(program.tables,ti).fields,&at(program.retentions,i).hold) {
+            Result.Ok(n) => {hold=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"ral_runtime::evolution::Retention { table: ");quoted(program,&mut out,&at(program.retentions,i).table);
+        raw(&mut out,", expires: ");num(&mut out,expires);
+        raw(&mut out,", hold: ");num(&mut out,hold);raw(&mut out," },\n");
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+fn observed(program: &Ast.Program, out: &mut Bytes) -> Int {
+    raw(&mut out,"static OBSERVED: &[ral_runtime::observability::ObservedTable] = &[\n");
+    for i in 0..length(program.tables) {
+        raw(&mut out,"ral_runtime::observability::ObservedTable { table: ");quoted(program,&mut out,&at(program.tables,i).name);
+        raw(&mut out,", events: ");boolean(&mut out,at(program.tables,i).observe);
+        raw(&mut out,", audit: ");boolean(&mut out,at(program.tables,i).audit);
+        raw(&mut out," },\n");
+    }
+    return raw(&mut out,"];\n");
+}
+fn crypto_max(program: &Ast.Program, name: &Ast.Span) -> Result[Int,Bytes] {
+    let index: Int = -1;
+    match CodegenTypes.index_of(program,name) {
+        Result.Ok(n) => {index=n;},Result.Err(problem) => {return err[Int,Bytes](problem);}
+    }
+    match at(program.types,index).shape {
+        Ast.TypeShape.Bytes(shape) => {return ok[Int,Bytes](shape.max_bytes);},
+        Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+        Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Secret(shape)=>{},Ast.TypeShape.Enum(shape)=>{},
+        Ast.TypeShape.Option(shape)=>{},Ast.TypeShape.Result(shape)=>{},Ast.TypeShape.Record(shape)=>{},
+        Ast.TypeShape.Collection(shape)=>{},Ast.TypeShape.Variant(shape)=>{}
+    }
+    return err[Int,Bytes]("crypto type is not Bytes");
+}
+fn crypto_spec(program: &Ast.Program, out: &mut Bytes, i: Int, entry: &Ast.CryptoDecl) -> Result[Int,Bytes] {
+        let maxima: Seq[Int] = seq[Int](length(entry.params));
+        for p in 0..length(entry.params) {
+            match crypto_max(program,&at(entry.params,p).ty) {
+                Result.Ok(n) => {append_to[Int](&mut maxima,n);},
+                Result.Err(problem) => {
+                    let error: Bytes = bytes(8192);raw(&mut error,"crypto input ");
+                    add_name(program,&mut error,&at(entry.params,p).name);
+                    raw(&mut error," is not Bytes");return err[Int,Bytes](error);
+                }
+            }
+        }
+        let result_max: Int = 0;
+        if !CodegenTypes.is_name(program,&entry.result,"Bool") {
+            match crypto_max(program,&entry.result) {
+                Result.Ok(n) => {result_max=n;},
+                Result.Err(problem) => {return err[Int,Bytes]("crypto output is not Bytes or Bool");}
+            }
+        }
+        raw(&mut out,"ral_runtime::crypto::CryptoSpec { name: ");quoted(program,&mut out,&entry.name);
+        raw(&mut out,", roles: ");roles(&mut out,&entry.roles);
+        raw(&mut out,", input_fields: &[\n");
+        match fields(program,&mut out,&entry.params) {
+            Result.Ok(n) => {},Result.Err(problem) => {return err[Int,Bytes](problem);}
+        }
+        raw(&mut out,"], input_max: ");roles(&mut out,&maxima);
+        raw(&mut out,", output_max: ");num(&mut out,result_max);
+        raw(&mut out,", apply: crypto_");num(&mut out,i);
+        raw(&mut out," },\n");
+    return ok[Int,Bytes](0);
+}
+fn crypto_specs(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    raw(&mut out,"static CRYPTO: &[ral_runtime::crypto::CryptoSpec] = &[\n");
+    for i in 0..length(program.crypto) {
+        match crypto_spec(program,&mut out,i,&at(program.crypto,i)) {
+            Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+        }
+    }
+    raw(&mut out,"];\n");return ok[Int,Bytes](0);
+}
+pub fn emit(program: &Ast.Program, out: &mut Bytes) -> Result[Int,Bytes] {
+    match table_descriptors(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    match multi_descriptors(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    catalog(program,&mut out);
+    match queries(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    match routes(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    match clients(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    stores(program,&mut out);
+    match queues(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    match jobs(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    coordinators(program,&mut out);
+    match evolutions(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    match retentions(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    observed(program,&mut out);
+    match crypto_specs(program,&mut out) {
+        Result.Ok(n)=>{},Result.Err(problem)=>{return err[Int,Bytes](problem);}
+    }
+    raw(&mut out,"static APPLICATION: ral_runtime::Application = ral_runtime::Application {\n    tables: TABLES, catalog: &CATALOG, queries: QUERIES, multi: MULTI, routes: ROUTES, clients: CLIENTS,\n    stores: STORES, queues: QUEUES, jobs: JOBS, coordinators: COORDINATORS, crypto: CRYPTO,\n    evolutions: EVOLUTIONS, retentions: RETENTIONS, observed: OBSERVED,\n};\n");
+    return ok[Int,Bytes](0);
+}

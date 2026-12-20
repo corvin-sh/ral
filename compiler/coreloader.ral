@@ -1,0 +1,175 @@
+module CoreLoader;
+import "compiler/coreast.ral";
+import "compiler/coreparser.ral";
+import "compiler/corebackend.ral";
+import "compiler/paths.ral";
+import "stdlib/buffers.ral";
+import "stdlib/encoding.ral";
+
+pub record Emission { rust: Bytes; source_sha256: Bytes; sources: Bytes; }
+record Loaded {
+    units: Seq[CoreAst.Module]; paths: Seq[Bytes]; hashes: Seq[Bytes]; total: Seq[Int];
+}
+
+fn lower(byte: Int) -> Int {
+    if byte >= 65 && byte <= 90 { return byte + 32; }
+    return byte;
+}
+
+fn filename_matches(path: &Bytes, unit: &CoreAst.Module) -> Bool {
+    let start: Int = 0;
+    for i in 0..length(path) { if get(path, i) == 47 { start = i + 1; } }
+    let name: Bytes = CoreAst.text(unit, &unit.name, 4096);
+    if length(path) - start != length(name) + 4 { return false; }
+    for i in 0..length(name) {
+        if lower(get(path, start + i)) != lower(get(name, i)) { return false; }
+    }
+    let suffix: Bytes = ".ral";
+    for i in 0..4 {
+        if lower(get(path, start + length(name) + i)) != get(suffix, i) { return false; }
+    }
+    return true;
+}
+
+fn import_allowed(path: &Bytes) -> Bool {
+    let size: Int = length(path);
+    if size < 5 || size > 4096 { return false; }
+    if !Buffers.range_equal(path, size - 4, 4, &".ral", 0, 4) { return false; }
+    let component: Int = 0;
+    for i in 0..size + 1 {
+        let boundary: Bool = i == size;
+        if !boundary {
+            let byte: Int = get(path, i);
+            let letter: Bool = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+            if !letter && !(byte >= 48 && byte <= 57) && byte != 47 && byte != 95 && byte != 46 && byte != 45 { return false; }
+            boundary = byte == 47;
+        }
+        if boundary {
+            let count: Int = i - component;
+            if count == 0 { return false; }
+            if count == 1 && get(path, component) == 46 { return false; }
+            if count == 2 && get(path, component) == 46 && get(path, component + 1) == 46 { return false; }
+            component = i + 1;
+        }
+    }
+    return true;
+}
+
+fn load(path: &Bytes, state: &mut Loaded) -> Result[Int, Bytes] {
+    let canonical: Bytes = host_source_path(path);
+    for i in 0..length(state.paths) {
+        if equal(at(state.paths, i), canonical) { return ok[Int, Bytes](i); }
+    }
+    if length(state.units) >= 128 { return err[Int, Bytes]("resource: module closure exceeds 128 files"); }
+    let source: Bytes = host_read(path, 8388608);
+    let total: Int = at(state.total, 0) + length(source);
+    if total > 67108864 { return err[Int, Bytes]("resource: source closure exceeds 64 MiB"); }
+    set_at[Int](&mut state.total, 0, total);
+    match CoreParser.parse(source) {
+        Result.Ok(unit) => {
+            if !filename_matches(&canonical, &unit) { return err[Int, Bytes]("module name must match its .ral filename"); }
+            let digest: Bytes = sha256(&unit.source);
+            let encoded: Bytes = Encoding.hex(&digest);
+            let index: Int = length(state.units);
+            append_to[Bytes](&mut state.paths, canonical);
+            append_to[Bytes](&mut state.hashes, encoded);
+            append_to[CoreAst.Module](&mut state.units, unit);
+            return ok[Int, Bytes](index);
+        },
+        Result.Err(message) => { return err[Int, Bytes](message); }
+    }
+}
+
+fn sorted_paths(paths: &Seq[Bytes]) -> Seq[Int] {
+    let indices: Seq[Int] = seq[Int](length(paths));
+    for i in 0..length(paths) {
+        append_to[Int](&mut indices, i);
+        let position: Int = i;
+        loop length(paths) + 1 {
+            if position == 0 { break; }
+            let previous: Int = at(indices, position - 1);
+            if compare(at(paths, i), at(paths, previous)) >= 0 { break; }
+            set_at[Int](&mut indices, position, previous);
+            position = position - 1;
+        }
+        set_at[Int](&mut indices, position, i);
+    }
+    return indices;
+}
+
+pub fn compile(relative_source: &Bytes, directory: &Bytes, proof_native: Bool) -> Result[Emission, Bytes] {
+    let state: Loaded = Loaded {
+        units: seq[CoreAst.Module](128), paths: seq[Bytes](128),
+        hashes: seq[Bytes](128), total: seq[Int](1)
+    };
+    append_to[Int](&mut state.total, 0);
+    match load(relative_source, &mut state) {
+        Result.Ok(root) => { if root != 0 { return err[Emission, Bytes]("invalid root module index"); } },
+        Result.Err(message) => { return err[Emission, Bytes](message); }
+    }
+    let frames: Seq[Int] = seq[Int](128);
+    let next_import: Seq[Int] = seq[Int](128);
+    let order: Seq[Int] = seq[Int](128);
+    append_to[Int](&mut frames, 0);
+    append_to[Int](&mut next_import, 0);
+    // At most one iteration per source import plus one per module. The total
+    // source-byte cap bounds the import count independently of import cycles.
+    loop 67108864 {
+        if length(frames) == 0 { break; }
+        let top: Int = length(frames) - 1;
+        let current: Int = at(frames, top);
+        let next: Int = at(next_import, top);
+        if next == length(at(state.units, current).imports) {
+            pop[Int](&mut frames);
+            pop[Int](&mut next_import);
+            append_to[Int](&mut order, current);
+        } else {
+            set_at[Int](&mut next_import, top, next + 1);
+            let import_path: Bytes = slice(at(at(state.units, current).imports, next), 0, length(at(at(state.units, current).imports, next)), 4096);
+            if !import_allowed(&import_path) { return err[Emission, Bytes]("unsafe module import"); }
+            let before: Int = length(state.units);
+            match load(&import_path, &mut state) {
+                Result.Ok(index) => {
+                    if index == before {
+                        append_to[Int](&mut frames, index);
+                        append_to[Int](&mut next_import, 0);
+                    }
+                },
+                Result.Err(message) => { return err[Emission, Bytes](message); }
+            }
+        }
+    }
+    match CoreBackend.generate(&state.units, &order, 0, proof_native) {
+        Result.Err(message) => { return err[Emission, Bytes](message); },
+        Result.Ok(body) => {
+            let indices: Seq[Int] = sorted_paths(&state.paths);
+            let sources: Bytes = bytes(8388608);
+            let generated: Bytes = bytes(67108864);
+            Buffers.append(&mut sources, &"{");
+            Buffers.append(&mut generated, &"mod host;\n");
+            for i in 0..length(indices) {
+                let index: Int = at(indices, i);
+                let quoted: Bytes = Buffers.quote_json(at(state.paths, index), 32768);
+                let rust_path: Bytes = Buffers.quote_rust(at(state.paths, index), 32768);
+                if i != 0 { Buffers.append(&mut sources, &","); }
+                Buffers.append(&mut sources, &quoted);
+                Buffers.append(&mut sources, &":\"");
+                Buffers.append(&mut sources, at(state.hashes, index));
+                Buffers.append(&mut sources, &"\"");
+                Buffers.append(&mut generated, &"// source ");
+                Buffers.append(&mut generated, &rust_path);
+                Buffers.append(&mut generated, &" sha256=");
+                Buffers.append(&mut generated, at(state.hashes, index));
+                Buffers.append(&mut generated, &"\n");
+            }
+            Buffers.append(&mut sources, &"}\n");
+            Buffers.append(&mut generated, &body);
+            let receipt: Bytes = Paths.join(directory, &"core-source-closure.json");
+            host_write_new(&receipt, &sources);
+            return ok[Emission, Bytes](Emission {
+                rust: generated, sources: sources,
+                source_sha256: slice(at(state.hashes, 0), 0, 64, 64)
+            });
+        }
+    }
+}

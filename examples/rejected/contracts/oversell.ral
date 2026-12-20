@@ -1,0 +1,16 @@
+// Start-here example 3 of 5. inventory.ral without the `require enough` guard.
+// `ralc check` must reject it: Z3 finds q = 1 with stock = 0, which would make
+// stock negative. No binary is produced.
+type Quantity = Int[0, 1000000];
+table Inventory {
+  stock: Quantity;
+  reserved: Quantity;
+  total: Quantity;
+  invariant conservation: row.stock + row.reserved == row.total;
+  transition reserve(q: Quantity) {
+    require positive: q > 0;
+    // Missing stock >= q: this must fail before a binary is generated.
+    set stock = row.stock - q;
+    set reserved = row.reserved + q;
+  }
+}

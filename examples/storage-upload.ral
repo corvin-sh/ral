@@ -1,0 +1,8 @@
+// Closed local filesystem + SQLite storage profile. A verified tenant and
+// subject own isolated quotas, cache entries and object names; no raw path or
+// SQL in source. Each object is bounded to 32 KiB; each owner holds 64 KiB.
+object_store Assets(32768, 65536) {
+    permit read role 0;
+    permit read role 2;
+    permit write role 0;
+}

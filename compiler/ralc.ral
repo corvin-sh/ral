@@ -1,0 +1,17 @@
+module Ralc;
+import "compiler/driver.ral";
+import "stdlib/buffers.ral";
+
+pub fn main() -> Int {
+    match Driver.execute() {
+        Result.Ok(status) => { return status; },
+        Result.Err(reason) => {
+            let diagnostic: Bytes = bytes(length(reason)+8);
+            Buffers.append(&mut diagnostic,"ralc: ");
+            Buffers.append(&mut diagnostic,&reason);
+            Buffers.append(&mut diagnostic,"\n");
+            host_stderr(&diagnostic);
+            return 1;
+        }
+    }
+}

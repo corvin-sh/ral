@@ -1,0 +1,139 @@
+module SequenceProof;
+import "compiler/coreast.ral";
+import "compiler/coreparser.ral";
+import "compiler/paths.ral";
+import "stdlib/buffers.ral";
+import "stdlib/encoding.ral";
+import "stdlib/numbers.ral";
+
+// The Core parser selects declarations, not occurrences in comments or strings.
+// This backend accepts two complete canonical productions, not arbitrary loops.
+fn add(out: &mut Bytes, text: &Bytes) -> Int { return Buffers.append(&mut out,text); }
+fn number(out: &mut Bytes, n: Int) -> Int { return add(&mut out,&Numbers.format_i64(n,21)); }
+fn quoted(out: &mut Bytes, text: &Bytes) -> Int {
+    return add(&mut out,&Buffers.quote_json(text,length(text)*6+2));
+}
+fn select_function(unit: &CoreAst.Module, name: &Bytes) -> Int {
+    if length(name) == 0 || length(name) > 128 { return -1; }
+    let found: Int = -1;
+    for i in 0..length(&unit.functions) {
+        if Buffers.range_equal(&unit.source,at(&unit.functions,i).name.start,at(&unit.functions,i).name.length,name,0,length(name)) {
+            if found >= 0 || at(&unit.functions,i).public { return -1; }
+            found = i;
+        }
+    }
+    return found;
+}
+fn fallback(unit: &CoreAst.Module, index: Int) -> Int {
+    let body: Int = at(&unit.functions,index).body.index;
+    if length(&at(&unit.blocks,body).statements) != 2 { return -1; }
+    let stmt: Int = at(&at(&unit.blocks,body).statements,1).index;
+    match at(&unit.statements,stmt).kind {
+        CoreAst.StmtKind.Return(id) => {
+            match at(&unit.expressions,id.index).kind {
+                CoreAst.ExprKind.Call(call) => {
+                    if length(&call.arguments) != 1 { return -1; }
+                    match at(&unit.expressions,at(&call.arguments,0).index).kind {
+                        CoreAst.ExprKind.Integer(value) => { return value; },
+                        CoreAst.ExprKind.Boolean(_) => {}, CoreAst.ExprKind.Text(_) => {},
+                        CoreAst.ExprKind.Variable(_) => {}, CoreAst.ExprKind.Borrow(_) => {},
+                        CoreAst.ExprKind.Field(_) => {}, CoreAst.ExprKind.Record(_) => {},
+                        CoreAst.ExprKind.Call(_) => {}, CoreAst.ExprKind.Case(_) => {},
+                        CoreAst.ExprKind.Unary(_) => {}, CoreAst.ExprKind.Binary(_) => {}
+                    }
+                },
+                CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {},
+                CoreAst.ExprKind.Text(_) => {}, CoreAst.ExprKind.Variable(_) => {},
+                CoreAst.ExprKind.Borrow(_) => {}, CoreAst.ExprKind.Field(_) => {},
+                CoreAst.ExprKind.Record(_) => {}, CoreAst.ExprKind.Case(_) => {},
+                CoreAst.ExprKind.Unary(_) => {}, CoreAst.ExprKind.Binary(_) => {}
+            }
+        },
+        CoreAst.StmtKind.Let(_) => {}, CoreAst.StmtKind.Assign(_) => {},
+        CoreAst.StmtKind.AssignField(_) => {}, CoreAst.StmtKind.Evaluate(_) => {},
+        CoreAst.StmtKind.Conditional(_) => {}, CoreAst.StmtKind.Iterate(_) => {},
+        CoreAst.StmtKind.BoundedLoop(_) => {}, CoreAst.StmtKind.Break => {},
+        CoreAst.StmtKind.Continue => {}, CoreAst.StmtKind.Match(_) => {}
+    }
+    return -1;
+}
+fn copy_form(name: &Bytes) -> Bytes {
+    let out: Bytes = bytes(1024);
+    add(&mut out,"fn "); add(&mut out,name);
+    add(&mut out,"(values: &Seq[ResultItem], extra: Int) -> Seq[ResultItem] {\n    let out: Seq[ResultItem] = seq[ResultItem](length(values)+extra);\n    for i in 0..length(values) {\n        let path: Bytes = slice(at(values,i).path,0,length(at(values,i).path),length(at(values,i).path));\n        append_to[ResultItem](&mut out,ResultItem{origin:at(values,i).origin,path:path});\n    }\n    return out;\n}");
+    return out;
+}
+fn find_form(provider: &Bytes, caller: &Bytes, spare: Int) -> Bytes {
+    let out: Bytes = bytes(1024);
+    add(&mut out,"fn "); add(&mut out,caller);
+    add(&mut out,"(state: &ResultFlow, key: &Bytes) -> Seq[ResultItem] {\n    for i in 0..length(state.vars) {\n        let pos: Int = length(state.vars)-i-1;\n        if equal(&at(&state.vars,pos).name,key) {\n            return ");
+    add(&mut out,provider); add(&mut out,"(&at(&state.vars,pos).values,"); number(&mut out,spare);
+    add(&mut out,");\n        } else {}\n    }\n    return seq[ResultItem]("); number(&mut out,spare); add(&mut out,");\n}");
+    return out;
+}
+fn provider_module(name: &Bytes) -> Bytes {
+    let out: Bytes = bytes(1024);
+    add(&mut out,"import SequenceRules\nnamespace SequenceBank\ntheorem copyCorrect : CopyContract (copyText ");
+    quoted(&mut out,name); add(&mut out,") "); quoted(&mut out,name);
+    add(&mut out," := copyRule "); quoted(&mut out,name);
+    add(&mut out,"\n#print axioms copyCorrect\nend SequenceBank\n");
+    return out;
+}
+fn pair(out: &mut Bytes, provider: &Bytes, caller: &Bytes, spare: Int) -> Int {
+    quoted(&mut out,provider); add(&mut out," "); quoted(&mut out,caller); add(&mut out," ");
+    return number(&mut out,spare);
+}
+fn client_module(provider: &Bytes, caller: &Bytes, spare: Int) -> Bytes {
+    let out: Bytes = bytes(2048);
+    add(&mut out,"import SequenceProvider\nnamespace SequenceBank\ntheorem findCorrect : FindContract (copyText ");
+    quoted(&mut out,provider); add(&mut out,") (findText "); pair(&mut out,provider,caller,spare);
+    add(&mut out,") "); pair(&mut out,provider,caller,spare); add(&mut out," "); number(&mut out,spare);
+    add(&mut out," := findRule "); pair(&mut out,provider,caller,spare);
+    add(&mut out," copyCorrect\n#print axioms findCorrect\nend SequenceBank\n");
+    return out;
+}
+fn describe(out: &mut Bytes, name: &Bytes, start: Int, form: &Bytes, lean: &Bytes) -> Int {
+    add(&mut out,"{\"name\":"); quoted(&mut out,name);
+    add(&mut out,",\"start\":"); number(&mut out,start);
+    add(&mut out,",\"end\":"); number(&mut out,start+length(form));
+    add(&mut out,",\"sha256\":"); quoted(&mut out,&Encoding.hex(&sha256(form)));
+    add(&mut out,",\"lean_sha256\":"); quoted(&mut out,&Encoding.hex(&sha256(lean)));
+    return add(&mut out,"}");
+}
+fn emit(unit: &CoreAst.Module, provider: &Bytes, caller: &Bytes, directory: &Bytes) -> Result[Int,Bytes] {
+    let p: Int = select_function(unit,provider);
+    let c: Int = select_function(unit,caller);
+    if p < 0 || c < 0 || p == c { return err[Int,Bytes]("sequence proof: expected two distinct unique private functions"); }
+    let spare: Int = fallback(unit,c);
+    if spare < 0 { return err[Int,Bytes]("sequence proof: expected literal fallback capacity"); }
+    let left: Int = at(&unit.functions,p).name.start-3;
+    let right: Int = at(&unit.functions,c).name.start-3;
+    let copy: Bytes = copy_form(provider);
+    let find: Bytes = find_form(provider,caller,spare);
+    if !Buffers.range_equal(&unit.source,left,length(copy),&copy,0,length(copy)) || !Buffers.range_equal(&unit.source,right,length(find),&find,0,length(find)) {
+        return err[Int,Bytes]("sequence proof: unsupported copy/search syntax, callee or capacity");
+    }
+    let first: Bytes = provider_module(provider);
+    let second: Bytes = client_module(provider,caller,spare);
+    let packet: Bytes = bytes(4096);
+    add(&mut packet,"{\"schema\":\"ral.sequence-proof.v1\",\"acceptance_claim\":false,\"source_sha256\":");
+    quoted(&mut packet,&Encoding.hex(&sha256(&unit.source)));
+    add(&mut packet,",\"compiler_sha256\":"); quoted(&mut packet,&Encoding.hex(&host_self_sha256()));
+    add(&mut packet,",\"spare\":"); number(&mut packet,spare);
+    add(&mut packet,",\"provider\":"); describe(&mut packet,provider,left,&copy,&first);
+    add(&mut packet,",\"caller\":"); describe(&mut packet,caller,right,&find,&second);
+    add(&mut packet,"}\n");
+    let parent: Bytes = Paths.parent(directory);
+    if length(parent) > 0 { host_mkdir_parents(&parent); }
+    host_mkdir_new(directory);
+    host_write_new(&Paths.join(directory,"SequenceProvider.lean"),&first);
+    host_write_new(&Paths.join(directory,"SequenceClient.lean"),&second);
+    host_write_new(&Paths.join(directory,"sequence.json"),&packet);
+    return ok[Int,Bytes](0);
+}
+pub fn generate(source: Bytes, provider: &Bytes, caller: &Bytes, directory: &Bytes) -> Result[Int,Bytes] {
+    match CoreParser.parse(source) {
+        Result.Err(reason) => { return err[Int,Bytes](reason); },
+        Result.Ok(unit) => { return emit(&unit,provider,caller,directory); }
+    }
+}

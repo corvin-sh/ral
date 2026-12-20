@@ -1,0 +1,51 @@
+// Closed nominal enum state, pure enum-valued contracts, eager calls, and
+// non-declaration-order exhaustive matches in ordinary/keyed callbacks.
+type Count = Int[0, 10];
+enum Status { Open, Paused, Closed }
+enum Mode { Idle, Advance }
+
+fn advance(status: Status) -> Status {
+  require known: status == Status.Open || status == Status.Paused || status == Status.Closed;
+  ensure never_open: result != Status.Open;
+  match status {
+    Status.Closed => Status.Closed,
+    Status.Open => Status.Paused,
+    Status.Paused => Status.Closed
+  }
+}
+
+fn active(status: Status) -> Bool {
+  match status {
+    Status.Paused => true,
+    Status.Closed => false,
+    Status.Open => true
+  }
+}
+
+fn pick(status: Status, mode: Mode) -> Status {
+  if mode == Mode.Advance { advance(status) } else { status }
+}
+
+table Tasks {
+  status: Status;
+  count: Count;
+  enabled: Bool;
+  invariant legal: match row.status {
+    Status.Open => true,
+    Status.Paused => true,
+    Status.Closed => true
+  };
+  transition tick(mode: Mode) {
+    require enabled: row.enabled && active(row.status);
+    require room: row.count < 10;
+    set status = pick(row.status, mode);
+    set count = row.count + 1;
+  }
+  keyed transition close() {
+    require not_closed: row.status != Status.Closed;
+    set status = Status.Closed;
+  }
+  transition reopen() {
+    set status = Status.Open;
+  }
+}

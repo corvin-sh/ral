@@ -1,0 +1,33 @@
+# cargo-deny configuration: `cargo deny check` (https://embarkstudios.github.io/cargo-deny/).
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "ISC",
+    "Unicode-3.0",
+]
+# Workspace crates are publish = false and carry the project licence via LICENSE.md.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+# Duplicate HTTP stacks (tiny_http + hyper, ureq + reqwest) are tracked in an issue.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

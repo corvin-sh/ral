@@ -1,0 +1,42 @@
+// A checked native reservation command: order IDs and USD cents never mix.
+type OrderId = Int[1, 1000000];
+type UsdCents = Int[0, 1000000];
+type SmallOrder = Int[0, 1000];
+enum State { Open, Closed }
+record Command { order: OrderId; amount: UsdCents; }
+variant Decision { Accepted(UsdCents), Insufficient(UsdCents), Closed }
+
+fn small_amount(amount: UsdCents) -> SmallOrder {
+    require bounded: amount <= 1000;
+    ensure contained: result <= 1000;
+    narrow[SmallOrder](amount)
+}
+
+fn decide(command: Command, available: UsdCents, state: State) -> Decision {
+    match state {
+        State.Open => if command.amount <= available {
+            Decision.Accepted(available - command.amount)
+        } else {
+            Decision.Insufficient(available)
+        },
+        State.Closed => Decision.Closed
+    }
+}
+
+fn balance(command: Command, available: UsdCents, state: State) -> UsdCents {
+    match decide(command, available, state) {
+        Decision.Accepted(new_amount) => new_amount,
+        Decision.Insufficient(previous) => previous,
+        Decision.Closed => available
+    }
+}
+
+table Orders {
+    order_id: OrderId;
+    available: UsdCents;
+    state: State;
+    keyed transition reserve(request_id: OrderId, amount: UsdCents) {
+        require identity: row.order_id == request_id;
+        set available = balance(Command { order: request_id, amount: amount }, row.available, row.state);
+    }
+}

@@ -1,0 +1,6 @@
+type Key = Int[0, 3];
+type Amount = Int[-4, 4];
+type Index = Map[Key, Amount, 3];
+fn Collision(key: Key) -> Index {
+    items[Index]((key, 1), (key, 2))
+}

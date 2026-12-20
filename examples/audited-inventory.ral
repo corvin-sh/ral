@@ -1,0 +1,17 @@
+type Owner = Int[0, 1000];
+type Units = Int[0, 10];
+table Inventory {
+  stock: Units;
+  reserved: Units;
+  owner_id: Owner;
+  owned by owner_id;
+  observe;
+  audit;
+  invariant conservation: row.stock + row.reserved == 10;
+  keyed transition reserve(q: Units) {
+    require positive: q > 0;
+    require sufficient: row.stock >= q;
+    set stock = row.stock - q;
+    set reserved = row.reserved + q;
+  }
+}

@@ -1,0 +1,234 @@
+module CodegenValues;
+import "compiler/ast.ral";
+import "compiler/codegentypes.ral";
+import "stdlib/buffers.ral";
+
+record Piece { kind: Int; index: Int; depth: Int; source: Bytes; literal: Bytes; }
+fn raw(work: &mut Seq[Piece], text: Bytes) -> Int {
+    return append_to[Piece](&mut work,Piece {kind:0,index:0,depth:0,source:bytes(0),literal:text});
+}
+fn convert(work: &mut Seq[Piece], index: Int, depth: Int, source: Bytes) -> Int {
+    return append_to[Piece](&mut work,Piece {kind:1,index:index,depth:depth,source:source,literal:bytes(0)});
+}
+fn num(n: Int) -> Bytes {return CodegenTypes.number(n);}
+fn source_index(program: &Ast.Program, ty: &Ast.Span) -> Result[Int,Bytes] {
+    if CodegenTypes.is_name(program,ty,"Bool") {return ok[Int,Bytes](-1);}
+    return CodegenTypes.index_of(program,ty);
+}
+fn indexed(prefix: &Bytes, n: Int, suffix: &Bytes) -> Bytes {
+    let out: Bytes = bytes(length(prefix)+length(suffix)+24);
+    Buffers.append(&mut out,prefix);CodegenTypes.add_number(&mut out,n);Buffers.append(&mut out,suffix);
+    return out;
+}
+fn wrap(prefix: &Bytes, source: &Bytes, suffix: &Bytes) -> Bytes {
+    let out: Bytes = bytes(length(prefix)+length(source)+length(suffix)+1);
+    Buffers.append(&mut out,prefix);Buffers.append(&mut out,source);Buffers.append(&mut out,suffix);
+    return out;
+}
+fn child(program: &Ast.Program, work: &mut Seq[Piece], name: &Ast.Span, depth: Int, source: Bytes) -> Result[Int,Bytes] {
+    let id: Int = 0;
+    match source_index(program,name) {Result.Ok(n)=>{id=n;},Result.Err(e)=>{return err[Int,Bytes](e);} }
+    convert(&mut work,id,depth,source);
+    return ok[Int,Bytes](0);
+}
+fn with_index(prefix: &Bytes, index: Int, suffix: &Bytes) -> Bytes {
+    return indexed(prefix,index,suffix);
+}
+fn sum_payload(program: &Ast.Program, index: Int, arm: Int) -> Result[Int,Bytes] {
+    match at(program.types,index).shape {
+        Ast.TypeShape.Option(item) => {
+            if arm==0 {return ok[Int,Bytes](-2);}
+            if arm==1 {return source_index(program,item);}
+        },
+        Ast.TypeShape.Result(pair) => {
+            if arm==0 {return source_index(program,&pair.ok_type);}
+            if arm==1 {return source_index(program,&pair.err_type);}
+        },
+        Ast.TypeShape.Variant(cases) => {
+            if arm>=0 && arm<length(cases) {
+                match at(cases,arm).payload {
+                    Option.Some(item) => {return source_index(program,item);},
+                    Option.None => {return ok[Int,Bytes](-2);}
+                }
+            }
+        },
+        Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+        Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+        Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Record(shape)=>{},Ast.TypeShape.Collection(shape)=>{}
+    }
+    return err[Int,Bytes]("invalid native sum case");
+}
+fn sum_count(program: &Ast.Program, index: Int) -> Int {
+    match at(program.types,index).shape {
+        Ast.TypeShape.Option(item)=>{return 2;},Ast.TypeShape.Result(pair)=>{return 2;},
+        Ast.TypeShape.Variant(cases)=>{return length(cases);},
+        Ast.TypeShape.Range(shape)=>{},Ast.TypeShape.Decimal(shape)=>{},Ast.TypeShape.BigInt(bits)=>{},
+        Ast.TypeShape.Text(shape)=>{},Ast.TypeShape.Bytes(shape)=>{},Ast.TypeShape.Secret(shape)=>{},
+        Ast.TypeShape.Enum(cases)=>{},Ast.TypeShape.Record(shape)=>{},Ast.TypeShape.Collection(shape)=>{}
+    }
+    return 0;
+}
+fn sum_convert(program: &Ast.Program, work: &mut Seq[Piece], index: Int, source: &Bytes,
+               from: Bool, depth: Int) -> Result[Int,Bytes] {
+    let count: Int = sum_count(program,index);
+    if count==0 {return err[Int,Bytes]("type is not a native sum");}
+    if from {
+        raw(&mut work,", _ => return Err(\"invalid sum parameter\") }, _ => return Err(\"invalid sum parameter\") })");
+    } else {raw(&mut work," })");}
+    for reverse in 0..count {
+        let arm: Int = count-reverse-1;
+        let payload: Int = -2;
+        match sum_payload(program,index,arm) {Result.Ok(value)=>{payload=value;},Result.Err(e)=>{return err[Int,Bytes](e);} }
+        if arm+1<count {raw(&mut work,", "); }
+        if from {
+            if payload==-2 {
+                let text: Bytes = bytes(128);
+                Buffers.append(&mut text,"(");CodegenTypes.add_number(&mut text,arm);
+                Buffers.append(&mut text,", None) => U");CodegenTypes.add_number(&mut text,index);
+                Buffers.append(&mut text,"::C");CodegenTypes.add_number(&mut text,arm);
+                raw(&mut work,text);
+            } else {
+                raw(&mut work,")");
+                convert(&mut work,payload,depth+1,"payload.as_ref()");
+                let text: Bytes = bytes(128);
+                Buffers.append(&mut text,"(");CodegenTypes.add_number(&mut text,arm);
+                Buffers.append(&mut text,", Some(payload)) => U");CodegenTypes.add_number(&mut text,index);
+                Buffers.append(&mut text,"::C");CodegenTypes.add_number(&mut text,arm);
+                Buffers.append(&mut text,"(");raw(&mut work,text);
+            }
+        } else {
+            if payload==-2 {
+                let text: Bytes = bytes(128);
+                Buffers.append(&mut text,"U");CodegenTypes.add_number(&mut text,index);
+                Buffers.append(&mut text,"::C");CodegenTypes.add_number(&mut text,arm);
+                Buffers.append(&mut text," => TypedValue::Sum { tag: ");CodegenTypes.add_number(&mut text,arm);
+                Buffers.append(&mut text,", payload: None }");raw(&mut work,text);
+            } else {
+                raw(&mut work,")) }");
+                convert(&mut work,payload,depth+1,"value");
+                let text: Bytes = bytes(128);
+                Buffers.append(&mut text,"U");CodegenTypes.add_number(&mut text,index);
+                Buffers.append(&mut text,"::C");CodegenTypes.add_number(&mut text,arm);
+                Buffers.append(&mut text,"(value) => TypedValue::Sum { tag: ");
+                CodegenTypes.add_number(&mut text,arm);
+                Buffers.append(&mut text,", payload: Some(Box::new(");raw(&mut work,text);
+            }
+        }
+    }
+    if from {raw(&mut work,wrap("(match ",source," { TypedValue::Sum { tag, payload } => match (*tag, payload) { "));}
+    else {raw(&mut work,wrap("(match ",source," { "));}
+    return ok[Int,Bytes](0);
+}
+// No recursive RAL calls: all value-conversion continuations are explicit
+// checked worklist pieces, including nested records and sum payloads.
+fn translate(program: &Ast.Program, name: &Ast.Span, source: &Bytes, from: Bool) -> Result[Bytes,Bytes] {
+    let start: Int = 0;
+    match source_index(program,name) {Result.Ok(n)=>{start=n;},Result.Err(e)=>{return err[Bytes,Bytes](e);} }
+    let work: Seq[Piece] = seq[Piece](length(program.types)*512+128);
+    convert(&mut work,start,0,wrap("",source,""));
+    let output: Bytes = bytes(length(program.source)*32+length(source)*16+8192);
+    loop length(program.types)*512+128 {
+        if length(work)==0 {break;}
+        let step: Piece = pop[Piece](&mut work);
+        if step.kind==0 {Buffers.append(&mut output,&step.literal);}
+        else {
+            if step.depth > length(program.types)*4+4 {return err[Bytes,Bytes]("cyclic native value conversion");}
+            let index: Int = step.index;
+            let path: Bytes = step.source;
+            if index == -1 {
+                if from {raw(&mut work,wrap("(match ",&path," { TypedValue::Bool(b) => i64::from(*b), _ => return Err(\"invalid Boolean parameter\") })"));}
+                else {raw(&mut work,wrap("TypedValue::Bool((",&path,") != 0)"));}
+            } else {
+                match at(program.types,index).shape {
+                    Ast.TypeShape.Range(shape) => {
+                        if from {raw(&mut work,wrap("(match ",&path," { TypedValue::Int(n) => *n, _ => return Err(\"invalid integer parameter\") })"));}
+                        else {raw(&mut work,wrap("TypedValue::Int(",&path,")"));}
+                    },
+                    Ast.TypeShape.Decimal(shape) => {
+                        if from {raw(&mut work,wrap("(match ",&path," { TypedValue::Decimal(n) => *n, _ => return Err(\"invalid decimal parameter\") })"));}
+                        else {raw(&mut work,wrap("TypedValue::Decimal(",&path,")"));}
+                    },
+                    Ast.TypeShape.Enum(shape) => {
+                        if from {raw(&mut work,wrap("(match ",&path," { TypedValue::Enum(n) => *n as i64, _ => return Err(\"invalid enum parameter\") })"));}
+                        else {raw(&mut work,wrap("TypedValue::Enum((",&path,") as usize)"));}
+                    },
+                    Ast.TypeShape.Text(shape) => {
+                        if from {
+                            let out: Bytes = bytes(32768);Buffers.append(&mut out,"(match ");Buffers.append(&mut out,&path);
+                            Buffers.append(&mut out," { TypedValue::Text(s) => S");CodegenTypes.add_number(&mut out,index);
+                            Buffers.append(&mut out,"(s.as_str()), _ => return Err(\"invalid text parameter\") })");raw(&mut work,out);
+                        } else {raw(&mut work,wrap("TypedValue::Text((",&path,").0.to_owned())"));}
+                    },
+                    Ast.TypeShape.Bytes(shape) => {
+                        if from {
+                            let out: Bytes = bytes(32768);Buffers.append(&mut out,"(match ");Buffers.append(&mut out,&path);
+                            Buffers.append(&mut out," { TypedValue::Bytes(bytes) => S");CodegenTypes.add_number(&mut out,index);
+                            Buffers.append(&mut out,"(bytes.as_slice()), _ => return Err(\"invalid byte parameter\") })");raw(&mut work,out);
+                        } else {raw(&mut work,wrap("TypedValue::Bytes((",&path,").0.to_vec())"));}
+                    },
+                    Ast.TypeShape.BigInt(bits) => {
+                        if from {
+                            let out: Bytes = bytes(32768);Buffers.append(&mut out,"(match ");Buffers.append(&mut out,&path);
+                            Buffers.append(&mut out," { TypedValue::BigInt(s) => BigInt::<");CodegenTypes.add_number(&mut out,(bits+63)/64);
+                            Buffers.append(&mut out,">::parse_decimal(s, ");CodegenTypes.add_number(&mut out,bits);
+                            Buffers.append(&mut out,").map_err(|_| \"invalid bigint parameter\")?, _ => return Err(\"invalid bigint parameter\") })");raw(&mut work,out);
+                        } else {raw(&mut work,wrap("TypedValue::BigInt((",&path,").to_string())"));}
+                    },
+                    Ast.TypeShape.Record(record) => {
+                        if from {
+                            raw(&mut work," }, _ => return Err(\"invalid record parameter\") })");
+                            for offset in 0..length(record.fields) {
+                                let i: Int = length(record.fields)-offset-1;
+                                if i+1 < length(record.fields) {raw(&mut work,", ");}
+                                let child_path: Bytes = with_index("values.get(",i,").ok_or(\"short record\")?");
+                                match child(program,&mut work,&at(record.fields,i).ty,step.depth+1,child_path) {
+                                    Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);}
+                                }
+                                raw(&mut work,with_index("f",i,": "));
+                            }
+                            let prefix: Bytes = bytes(32768);Buffers.append(&mut prefix,"(match ");Buffers.append(&mut prefix,&path);
+                            Buffers.append(&mut prefix," { TypedValue::Record(values) if values.len() == ");
+                            CodegenTypes.add_number(&mut prefix,length(record.fields));Buffers.append(&mut prefix," => R");
+                            CodegenTypes.add_number(&mut prefix,index);Buffers.append(&mut prefix," { ");raw(&mut work,prefix);
+                        } else {
+                            raw(&mut work,"]) })");
+                            for offset in 0..length(record.fields) {
+                                let i: Int = length(record.fields)-offset-1;
+                                if i+1 < length(record.fields) {raw(&mut work,", ");}
+                                match child(program,&mut work,&at(record.fields,i).ty,step.depth+1,with_index("value.f",i,"")) {
+                                    Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);}
+                                }
+                            }
+                            raw(&mut work,wrap("({ let value = ",&path,"; TypedValue::Record(vec!["));
+                        }
+                    },
+                    Ast.TypeShape.Option(item) => {
+                        match sum_convert(program,&mut work,index,&path,from,step.depth) {
+                            Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);}
+                        }
+                    },
+                    Ast.TypeShape.Result(pair) => {
+                        match sum_convert(program,&mut work,index,&path,from,step.depth) {
+                            Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);}
+                        }
+                    },
+                    Ast.TypeShape.Variant(cases) => {
+                        match sum_convert(program,&mut work,index,&path,from,step.depth) {
+                            Result.Ok(n)=>{},Result.Err(e)=>{return err[Bytes,Bytes](e);}
+                        }
+                    },
+                    Ast.TypeShape.Secret(shape) => {return err[Bytes,Bytes]("Secret cannot cross typed value boundary");},
+                    Ast.TypeShape.Collection(shape) => {return err[Bytes,Bytes]("collection cannot cross typed value boundary");}
+                }
+            }
+        }
+    }
+    if length(work)!=0 {return err[Bytes,Bytes]("native value conversion work budget exceeded");}
+    return ok[Bytes,Bytes](output);
+}
+pub fn from_typed(program: &Ast.Program, name: &Ast.Span, source: &Bytes) -> Result[Bytes,Bytes] {
+    return translate(program,name,source,true);
+}
+pub fn to_typed(program: &Ast.Program, name: &Ast.Span, source: &Bytes) -> Result[Bytes,Bytes] {
+    return translate(program,name,source,false);
+}

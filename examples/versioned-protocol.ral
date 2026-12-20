@@ -1,0 +1,40 @@
+// Every route binds an existing verified operation. Versions are distinct keyed identities.
+type Count = Int[0, 1000000];
+table Counter {
+  value: Count;
+  enabled: Bool;
+  keyed transition add(delta: Count) {
+    require enabled: row.enabled;
+    require room: delta <= 1000000 - row.value;
+    set value = row.value + delta;
+  }
+}
+route create_v1 {
+  method: POST; table: Counter; version: 1; format: json; body_limit: 512;
+}
+route add_v1 {
+  method: POST; table: Counter; transition: add; version: 1; format: json; body_limit: 512;
+}
+route read_v1 {
+  method: GET; table: Counter; version: 1; format: json; stream;
+}
+route add_v2 {
+  method: POST; table: Counter; transition: add; version: 2; format: form; body_limit: 512;
+}
+route add_v3 {
+  method: POST; table: Counter; transition: add; version: 3; format: multipart; body_limit: 512;
+}
+route add_v4 {
+  method: POST; table: Counter; transition: add; version: 4; format: cbor; body_limit: 512;
+}
+route add_v5 {
+  method: POST; table: Counter; transition: add; version: 5; format: json; body_limit: 512;
+  query delta: Count;
+}
+route add_v7 {
+  method: POST; table: Counter; transition: add; version: 7; format: base64_cbor; body_limit: 512;
+}
+route add_v6 {
+  method: POST; table: Counter; transition: add; version: 6; format: json; body_limit: 512;
+  header delta: Count;
+}

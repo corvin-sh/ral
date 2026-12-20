@@ -1,0 +1,53 @@
+// Typed records over versioned HTTP routes: recursive typed ingress, checked transitions and SQLite round trips.
+type Count = Int[0, 100];
+type Label = Text[128];
+type Payload = Bytes[128];
+record Detail {
+    label: Label;
+    bytes: Payload;
+    used: Count;
+    limit: Count;
+    invariant capacity: value.used <= value.limit;
+}
+type MaybeDetail = Option[Detail];
+enum Failure { Rejected, Missing }
+type Outcome = Result[Detail, Failure];
+variant Message { Pending, Accepted(Detail), Failure(Failure) }
+
+fn from_outcome(outcome: Outcome, previous: Detail) -> Detail {
+    match outcome {
+        Outcome.Ok(detail) => detail,
+        Outcome.Err(reason) => previous
+    }
+}
+fn from_optional(optional: MaybeDetail, previous: Detail) -> Detail {
+    match optional {
+        MaybeDetail.None => previous,
+        MaybeDetail.Some(detail) => detail
+    }
+}
+fn from_message(message: Message, previous: Detail) -> Detail {
+    match message {
+        Message.Pending => previous,
+        Message.Accepted(detail) => detail,
+        Message.Failure(reason) => previous
+    }
+}
+
+table Documents {
+    detail: Detail;
+    optional: MaybeDetail;
+    outcome: Outcome;
+    message: Message;
+    keyed transition replace(candidate: Detail, received: Outcome, update: MaybeDetail, status: Message) {
+        set detail = from_outcome(received, candidate);
+        set optional = update;
+        set outcome = received;
+        set message = status;
+    }
+}
+route create_v1 { method: POST; table: Documents; version: 1; format: json; body_limit: 2048; }
+route read_v1 { method: GET; table: Documents; version: 1; format: json; }
+route replace_v1 { method: POST; table: Documents; transition: replace; version: 1; format: json; body_limit: 2048; }
+route replace_v2 { method: POST; table: Documents; transition: replace; version: 2; format: cbor; body_limit: 2048; }
+route replace_v3 { method: POST; table: Documents; transition: replace; version: 3; format: form; body_limit: 2048; }

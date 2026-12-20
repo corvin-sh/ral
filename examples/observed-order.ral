@@ -1,0 +1,68 @@
+// Order program combining authentication, durable work, a typed outbound
+// HTTP client, object storage, and an audit record written atomically with the outbox.
+type Units = Int[0, 100];
+type Owner = Int[0, 1000];
+table Orders {
+    stock: Units;
+    reserved: Units;
+    completed: Units;
+    owner_id: Owner;
+    owned by owner_id;
+    audit;
+    observe;
+    invariant conservation: row.stock + row.reserved + row.completed == 100;
+    transition reserve(q: Units) {
+        require positive: q > 0;
+        require available: row.stock >= q;
+        set stock = row.stock - q;
+        set reserved = row.reserved + q;
+    }
+    transition complete(q: Units) {
+        require held: row.reserved >= q;
+        set reserved = row.reserved - q;
+        set completed = row.completed + q;
+    }
+    transition reverse(q: Units) {
+        require completed: row.completed >= q;
+        set completed = row.completed - q;
+        set stock = row.stock + q;
+    }
+}
+queue Incoming {
+    message: Units;
+    version 1;
+    attempts 3;
+    effect Orders.reserve;
+}
+job Fulfillment {
+    checkpoint: Units;
+    attempts 3;
+    effect Orders.complete;
+    compensate Orders.reverse;
+}
+client Billing {
+    host: unresolvable.invalid;
+    port: 18443;
+    tls: false;
+    path: /effect;
+    method: POST;
+    ready: /health;
+    request { count: Units; }
+    response { count: Units; }
+    permit role 0;
+}
+client Lookup {
+    host: unresolvable.invalid;
+    port: 18443;
+    tls: false;
+    path: /lookup;
+    method: GET;
+    ready: /health;
+    request { }
+    response { count: Units; }
+    permit role 0;
+}
+object_store Assets(32768, 65536) {
+    permit read role 0;
+    permit write role 0;
+}

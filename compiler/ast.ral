@@ -1,0 +1,132 @@
+module Ast;
+
+// All spans refer to Program.source.  Indices refer to exactly one Program's arenas.
+pub record Span { start: Int; length: Int; line: Int; }
+pub record ExprId { index: Int; }
+pub record CryptoId { index: Int; }
+pub record Field { name: Span; ty: Span; line: Int; }
+pub record NamedExpr { name: Span; expr: ExprId; line: Int; }
+pub record VariantCase { name: Span; payload: Option[Span]; line: Int; }
+pub record NamePair { first: Span; second: Span; }
+pub record RecordEntry { name: Span; value: ExprId; }
+pub record CollectionItem { key: ExprId; value: Option[ExprId]; }
+pub record MatchArm { ty: Span; case_name: Span; binding: Option[Span]; value: ExprId; line: Int; }
+pub record BinaryData { op: Int; left: ExprId; right: ExprId; }
+pub record TypedValue { ty: Span; value: ExprId; }
+pub record TypedPair { ty: Span; left: ExprId; right: ExprId; }
+pub record VariantValue { ty: Span; case_name: Span; payload: Option[ExprId]; }
+pub record RecordValue { ty: Span; fields: Seq[RecordEntry]; }
+pub record DecimalValue { ty: Span; negative: Bool; integral: Span; fractional: Option[Span]; }
+pub record LiteralValue { ty: Span; value: Bytes; }
+pub record CollectionValue { ty: Span; items: Seq[CollectionItem]; }
+pub record CollectionCall { op: Int; result: Option[Span]; source: ExprId; other: Option[ExprId]; args: Seq[ExprId]; }
+pub record CallValue { name: Span; args: Seq[ExprId]; }
+pub record IfValue { condition: ExprId; yes: ExprId; no: ExprId; }
+pub record MatchValue { value: ExprId; arms: Seq[MatchArm]; }
+pub record MemberValue { value: ExprId; field: Span; }
+pub record VarValue { name: Span; row_prefix: Bool; }
+// Variable.name contains the whole canonicalized `row.FIELD` spelling when
+// row_prefix is true; transaction aliases `alias.FIELD` set row_prefix false.
+pub record TextValue { ty: Span; value: Span; }
+
+// Binary op numbers: 1 Add, 2 Sub, 3 Mul, 4 Lt, 5 Le, 6 Gt,
+// 7 Ge, 8 Eq, 9 Ne, 10 And, 11 Or. Collection op numbers:
+// 1 Add, 2 Remove, 3 Find, 4 Filter, 5 SortAsc, 6 SortDesc,
+// 7 Group, 8 Join, 9 Fold. No number denotes an unspecified operation.
+pub variant ExprKind {
+    Integer(Int), Boolean(Bool), Variable(VarValue), Construct(VariantValue),
+    Negative(ExprId), Not(ExprId), Record(RecordValue), Member(MemberValue),
+    Convert(TypedValue), Narrow(TypedValue), Decimal(DecimalValue), BigInt(TextValue),
+    Rescale(TypedValue), Round(TypedValue), Multiply(TypedPair), Divide(TypedPair),
+    Text(LiteralValue), BytesLiteral(LiteralValue), Collection(CollectionValue),
+    CollectionOp(CollectionCall), Length(TypedValue), Binary(BinaryData),
+    Call(CallValue), If(IfValue), Match(MatchValue)
+}
+pub record Expr { kind: ExprKind; line: Int; }
+pub record CryptoExpr { op: Span; args: Seq[CryptoId]; line: Int; }
+pub record RangeShape { min: Int; max: Int; }
+pub record DecimalShape { scale: Int; min: Int; max: Int; }
+pub record BoundedShape { max_bytes: Int; }
+pub record CollectionShape { kind: Int; key: Span; value: Option[Span]; capacity: Int; }
+pub record ResultShape { ok_type: Span; err_type: Span; }
+pub record RecordShape { fields: Seq[Field]; invariants: Seq[NamedExpr]; }
+pub variant TypeShape {
+    Range(RangeShape), Decimal(DecimalShape), BigInt(Int), Text(BoundedShape),
+    Bytes(BoundedShape), Secret(BoundedShape), Enum(Seq[Span]), Option(Span),
+    Result(ResultShape), Record(RecordShape), Collection(CollectionShape), Variant(Seq[VariantCase])
+}
+pub record TypeDecl { name: Span; shape: TypeShape; line: Int; }
+pub record Function { name: Span; params: Seq[Field]; result: Span; requires: Seq[NamedExpr]; ensures: Seq[NamedExpr]; body: ExprId; line: Int; }
+pub record ForeignKey { fields: Seq[Span]; target: Span; target_fields: Seq[Span]; line: Int; }
+pub record AccessRule { action: Span; role: Int; attribute: Option[NameInt]; line: Int; }
+pub record NameInt { name: Span; value: Int; }
+pub record Assignment { field: Span; value: ExprId; line: Int; }
+pub record Transition { fence: Option[Span]; name: Span; keyed: Bool; params: Seq[Field]; requires: Seq[NamedExpr]; assignments: Seq[Assignment]; line: Int; }
+pub record Table { name: Span; fields: Seq[Field]; owner: Option[Span]; tenant: Option[Span]; policies: Seq[AccessRule]; version: Option[Int]; uniques: Seq[Seq[Span]]; indexes: Seq[Seq[Span]]; foreign_keys: Seq[ForeignKey]; audit: Bool; observe: Bool; invariants: Seq[NamedExpr]; transitions: Seq[Transition]; line: Int; }
+// Query cardinality: 1 Many, 2 Optional, 3 One. count=true means Count;
+// count=false and column=Some(name) means Sum(name).
+pub record QueryAggregate { count: Bool; column: Option[Span]; }
+pub record QueryDecl { name: Span; table: Span; join: Option[Span]; filters: Seq[Span]; project: Seq[Span]; order: Seq[Span]; limit: Int; cardinality: Int; aggregate: Option[QueryAggregate]; line: Int; }
+pub record Coordinator { name: Span; allowed_roles: Seq[Int]; line: Int; }
+// Stream step kind: 1 Borrow, 2 Release, 3 Move, 4 Finish, 5 Cancel, 6 Close.
+pub record StreamStep { kind: Int; line: Int; }
+pub record StreamDecl { name: Span; capacity: Int; steps: Seq[StreamStep]; line: Int; }
+// Collection kind: 1 Seq, 2 Set, 3 Map; op uses the mapping above.
+pub record CollectionDecl { name: Span; kind: Int; key: Span; value: Option[Span]; capacity: Int; op: Int; args: Seq[Int]; line: Int; }
+pub record RowParticipant { name: Span; table: Span; line: Int; }
+pub record MultiAssignment { row: Span; field: Span; value: ExprId; line: Int; }
+pub record MultiTransition { name: Span; keyed: Bool; rows: Seq[RowParticipant]; params: Seq[Field]; requires: Seq[NamedExpr]; preserves: Seq[NamedExpr]; assignments: Seq[MultiAssignment]; line: Int; }
+pub record Route { name: Span; table: Span; transition: Option[Span]; method: Span; version: Int; format: Span; body_limit: Int; query: Seq[Field]; headers: Seq[Field]; stream: Bool; line: Int; }
+pub record HttpClient { name: Span; host: Span; port: Int; timeout_ms: Int; tls: Bool; path: Span; method: Span; readiness_path: Option[Span]; request: Seq[Field]; response: Seq[Field]; allowed_roles: Seq[Int]; line: Int; }
+pub record Queue { name: Span; message: Span; version: Int; attempts: Int; table: Span; effect: Span; line: Int; }
+pub record Job { name: Span; checkpoint: Span; attempts: Int; period_ms: Option[Int]; table: Span; effect: Span; compensate: Option[Span]; line: Int; }
+pub record ObjectStore { name: Span; max_bytes: Int; quota_bytes: Int; read_roles: Seq[Int]; write_roles: Seq[Int]; line: Int; }
+pub record MigrationMapping { target: Span; source: Span; cases: Option[Seq[NamePair]]; line: Int; }
+pub record Evolution { table: Span; previous: Seq[Field]; previous_owner: Option[Span]; previous_tenant: Option[Span]; previous_policies: Seq[AccessRule]; previous_uniques: Seq[Seq[Span]]; previous_indexes: Seq[Seq[Span]]; previous_foreign_keys: Seq[ForeignKey]; previous_version: Option[Int]; mappings: Seq[MigrationMapping]; line: Int; }
+pub record Retention { table: Span; expires: Span; hold: Span; line: Int; }
+pub record CryptoDecl { name: Span; roles: Seq[Int]; params: Seq[Field]; result: Span; body: CryptoId; line: Int; }
+// Only compound names with inter-token trivia need a normalized spelling.
+// Parser appends these in (start,length) order for bounded logarithmic lookup.
+pub record NormalizedName { name: Span; value: Bytes; }
+
+pub record Program {
+    source: Bytes;
+    normalized: Seq[NormalizedName];
+    exprs: Seq[Expr]; crypto_nodes: Seq[CryptoExpr];
+    types: Seq[TypeDecl]; functions: Seq[Function]; tables: Seq[Table]; queries: Seq[QueryDecl];
+    coordinators: Seq[Coordinator]; streams: Seq[StreamDecl]; collections: Seq[CollectionDecl];
+    transactions: Seq[MultiTransition]; routes: Seq[Route]; clients: Seq[HttpClient];
+    queues: Seq[Queue]; jobs: Seq[Job]; stores: Seq[ObjectStore]; evolutions: Seq[Evolution];
+    retentions: Seq[Retention]; crypto: Seq[CryptoDecl];
+}
+
+// Name resolution is an explicit copy; offsets still locate original source.
+// Inter-token trivia in compound names is omitted exactly as in the frozen parser.
+pub fn normalized_index(program: &Program, name: &Span) -> Int {
+    let low: Int = 0;
+    let high: Int = length(program.normalized);
+    loop length(program.normalized) + 1 {
+        if low >= high { break; } else { }
+        let mid: Int = low + (high - low) / 2;
+        let start: Int = at(program.normalized,mid).name.start;
+        let size: Int = at(program.normalized,mid).name.length;
+        if start < name.start || (start == name.start && size < name.length) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if low < length(program.normalized) &&
+        at(program.normalized,low).name.start == name.start &&
+        at(program.normalized,low).name.length == name.length {
+        return low;
+    } else { return 0 - 1; }
+}
+pub fn text(program: &Program, name: &Span, cap: Int) -> Bytes {
+    let id: Int = normalized_index(program,name);
+    if id >= 0 {
+        return slice(at(program.normalized,id).value,0,
+            length(at(program.normalized,id).value),cap);
+    } else { }
+    return slice(program.source, name.start, name.length, cap);
+}

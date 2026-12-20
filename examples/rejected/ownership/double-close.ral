@@ -1,0 +1,5 @@
+stream Twice[32] {
+  move transfer to worker;
+  finish worker;
+  finish worker;
+}

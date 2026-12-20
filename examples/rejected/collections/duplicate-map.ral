@@ -1,0 +1,4 @@
+type Key = Int[0, 10];
+type Item = Int[0, 10];
+type Entries = Map[Key, Item, 4];
+fn Duplicate() -> Entries { items[Entries]((1, 3), (1, 4)) }

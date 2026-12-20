@@ -1,0 +1,4 @@
+type Large = Int[0, 9223372036854775807];
+type Two = Seq[Large, 2];
+fn Unsafe(xs: Two) -> Large { fold[Large](xs) }
+fn AppearsSafe() -> Large { Unsafe(items[Two](1, 2)) }

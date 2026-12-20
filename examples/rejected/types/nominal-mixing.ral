@@ -1,0 +1,6 @@
+type OrderId = Int[1, 1000];
+type UsdCents = Int[0, 1000];
+record Command { id: OrderId; amount: UsdCents; }
+fn wrong(id: OrderId, amount: UsdCents) -> Command {
+    Command { id: amount, amount: id }
+}

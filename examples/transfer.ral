@@ -1,0 +1,18 @@
+// Start-here example 4 of 5. A keyed transaction over two rows of the same
+// table. `preserve total` asks the compiler to prove that the sum of both
+// balances is unchanged; the key makes a retried request apply at most once.
+// Native multi-row transfer with a machine-checked conservation obligation.
+// Every guard and both simultaneous writes use one BEGIN IMMEDIATE attempt.
+type Money = Int[0, 1000000];
+table Account {
+  balance: Money;
+  transition freeze() { require nonzero: row.balance > 0; }
+}
+keyed transaction transfer(from: Account, to: Account)(amount: Money) {
+  require positive: amount > 0;
+  require funds: from.balance >= amount;
+  require space: to.balance + amount <= 1000000;
+  preserve total: from.balance + to.balance;
+  set from.balance = from.balance - amount;
+  set to.balance = to.balance + amount;
+}

@@ -1,0 +1,4 @@
+type Item = Int[0, 5];
+type Values = Seq[Item, 2];
+fn Keep(left: Values, right: Values) -> Values { left }
+fn Unsafe(xs: Values) -> Values { Keep(xs, xs) }

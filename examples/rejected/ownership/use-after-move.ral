@@ -1,0 +1,5 @@
+stream Moved[32] {
+  move transfer to worker;
+  borrow transfer as view;
+  finish worker;
+}

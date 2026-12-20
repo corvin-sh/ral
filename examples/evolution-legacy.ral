@@ -1,0 +1,18 @@
+// An existing deployed database: keep this source to build the old native binary.
+type Units = Int[0, 1000000];
+type SubjectId = Int[0, 1000000];
+type UnixSecond = Int[0, 4102444800];
+enum LegacyStatus { Active, Archived }
+table Records {
+  owner_id: SubjectId;
+  units: Units;
+  expires_absolute: UnixSecond;
+  hold_flag: Bool;
+  status: LegacyStatus;
+  owned by owner_id;
+  keyed transition take(q: Units) {
+    require active: row.status == LegacyStatus.Active;
+    require enough: row.units >= q;
+    set units = row.units - q;
+  }
+}

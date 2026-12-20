@@ -1,0 +1,35 @@
+type Units = Int[0, 1000000];
+type AccountId = Int[0, 1000000];
+type TenantId = Int[0, 1000000];
+type UnixSecond = Int[0, 4102444800];
+table Accounts {
+    owner_id: AccountId;
+    tenant_id: TenantId;
+    balance: Units;
+    expires_absolute: UnixSecond;
+    hold_flag: Bool;
+    owned by owner_id;
+    tenant by tenant_id;
+    permit read role 1;
+    permit write role 1;
+    version 1;
+    unique (tenant_id, expires_absolute);
+    index (balance);
+    keyed transition take(q: Units) {
+        require enough: row.balance >= q;
+        set balance = row.balance - q;
+    }
+}
+table Reservations {
+    owner_id: AccountId;
+    tenant_id: TenantId;
+    account_id: AccountId;
+    units: Units;
+    owned by owner_id;
+    tenant by tenant_id;
+    permit read role 1;
+    permit write role 1;
+    version 1;
+    unique (owner_id, account_id);
+    foreign (account_id) references Accounts (id);
+}

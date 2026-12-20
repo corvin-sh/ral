@@ -1,0 +1,16 @@
+module Selftest;
+import "compiler/selftestparser.ral";
+import "compiler/selftestproof.ral";
+import "stdlib/numbers.ral";
+
+pub fn main() -> Int {
+    // Each runner emits its original-case receipts only after real assertions.
+    // Failure propagates before this completion marker can be emitted.
+    let parser_cases: Int = SelftestParser.run();
+    let proof_cases: Int = SelftestProof.run();
+    let count: Bytes = Numbers.format_i64(parser_cases + proof_cases,20);
+    write("{\"completed\":true,\"cases\":");
+    write(&count);
+    write("}\n");
+    return 0;
+}

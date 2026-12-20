@@ -1,0 +1,29 @@
+[package]
+name = "ral-verified-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "ral-native"
+path = "main.rs"
+
+[dependencies]
+ral-native-runtime = { path = "runtime" }
+
+# Optimize shared execution, not thousands of generated entry-point wrappers.
+[profile.dev]
+debug = 0
+incremental = false
+opt-level = 0
+overflow-checks = true
+debug-assertions = true
+
+# Path dependencies inside this workspace are excluded from the "*" override.
+[profile.dev.package.ral-native-runtime]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 1

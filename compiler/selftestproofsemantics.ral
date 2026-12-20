@@ -1,0 +1,190 @@
+module SelftestProofSemantics;
+import "compiler/ast.ral";
+import "compiler/semantics.ral";
+import "compiler/selftestproofhelpers.ral";
+import "compiler/selftestsupport.ral";
+import "stdlib/buffers.ral";
+
+fn counter() -> Ast.Program {
+    let source: Bytes = host_read("verification/self-hosting/baseline-r8/examples/keyed-counter.ral",1048576);
+    return SelftestProofHelpers.parse(source);
+}
+fn counter_identity(delta: Int) -> Semantics.Identity {
+    return SelftestProofHelpers.identity("Counter","add",1,SelftestProofHelpers.args(delta));
+}
+fn empty_row() -> Seq[Int] { return SelftestProofHelpers.no_args(); }
+fn keyed_history() -> Int {
+    let program: Ast.Program = counter();
+    let state: Semantics.Durable = Semantics.empty(8,8);
+    let checks: Int = SelftestProofHelpers.model(&program);
+    let initial: Seq[Int] = SelftestProofHelpers.ints(3,1);
+    checks = checks + SelftestProofHelpers.created(Semantics.create(&program,&mut state,"Counter",1,&initial,none[Int](),Semantics.Delivery.Normal),true);
+    let first: Semantics.Identity = counter_identity(4);
+    let expected: Seq[Int] = SelftestProofHelpers.ints(7,1);
+    let empty: Seq[Int] = empty_row();
+    let fresh: Semantics.Observation = Semantics.transition(&program,&mut state,&first,some[Bytes]("k"),none[Int](),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&fresh,true,3,&expected,0,"");
+    let disable: Semantics.Identity = SelftestProofHelpers.identity("Counter","disable",1,SelftestProofHelpers.no_args());
+    let disabled: Semantics.Observation = Semantics.transition(&program,&mut state,&disable,none[Bytes](),none[Int](),Semantics.Delivery.Normal);
+    let off: Seq[Int] = SelftestProofHelpers.ints(7,0);
+    checks = checks + SelftestProofHelpers.observed(&disabled,true,2,&off,0,"");
+    let replay: Semantics.Observation = Semantics.transition(&program,&mut state,&first,some[Bytes]("k"),none[Int](),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&replay,true,4,&expected,0,"");
+    let other: Semantics.Identity = counter_identity(5);
+    let conflict: Semantics.Observation = Semantics.transition(&program,&mut state,&other,some[Bytes]("k"),none[Int](),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&conflict,false,5,&empty,4,"");
+    checks = checks + SelftestProofHelpers.current(&state,"Counter",1,&off);
+    checks = checks + SelftestSupport.expect(length(state.ledger)==1,"replay and key conflict do not append history");
+    return SelftestSupport.record("semantics::tests::create_guard_simultaneous_and_keyed_history",checks);
+}
+fn atomic_history() -> Int {
+    let program: Ast.Program = counter();
+    let state: Semantics.Durable = Semantics.empty(8,8);
+    let checks: Int = SelftestProofHelpers.model(&program);
+    let initial: Seq[Int] = SelftestProofHelpers.ints(5,1);
+    let empty: Seq[Int] = empty_row();
+    checks = checks + SelftestProofHelpers.created(Semantics.create(&program,&mut state,"Counter",1,&initial,none[Int](),Semantics.Delivery.AbortBeforeCommit),false);
+    checks = checks + SelftestSupport.expect(length(state.rows)==0,"aborted create never publishes row");
+    checks = checks + SelftestProofHelpers.created(Semantics.create(&program,&mut state,"Counter",1,&initial,none[Int](),Semantics.Delivery.Normal),true);
+    let huge: Semantics.Identity = counter_identity(1000000);
+    let guard: Semantics.Observation = Semantics.transition(&program,&mut state,&huge,some[Bytes]("x"),none[Int](),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&guard,false,5,&empty,5,"room");
+    checks = checks + SelftestSupport.expect(length(state.ledger)==0,"failed transition leaves no receipt");
+    let two: Semantics.Identity = counter_identity(2);
+    let aborted: Semantics.Observation = Semantics.transition(&program,&mut state,&two,some[Bytes]("k"),none[Int](),Semantics.Delivery.AbortBeforeCommit);
+    checks = checks + SelftestProofHelpers.observed(&aborted,false,0,&empty,0,"");
+    checks = checks + SelftestSupport.expect(length(state.ledger)==0,"aborted transition did not consume key");
+    checks = checks + SelftestProofHelpers.current(&state,"Counter",1,&initial);
+    let lost: Semantics.Observation = Semantics.transition(&program,&mut state,&two,some[Bytes]("k"),none[Int](),Semantics.Delivery.LoseResponseAfterCommit);
+    checks = checks + SelftestProofHelpers.observed(&lost,true,0,&empty,0,"");
+    let seven: Seq[Int] = SelftestProofHelpers.ints(7,1);
+    checks = checks + SelftestProofHelpers.current(&state,"Counter",1,&seven);
+    checks = checks + SelftestSupport.expect(length(state.ledger)==1,"lost response retains one atomic keyed receipt");
+    let replay: Semantics.Observation = Semantics.transition(&program,&mut state,&two,some[Bytes]("k"),none[Int](),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&replay,true,4,&seven,0,"");
+    let one: Semantics.Identity = counter_identity(1);
+    let no_commit: Semantics.Observation = Semantics.transition(&program,&mut state,&one,some[Bytes]("uncertain"),none[Int](),Semantics.Delivery.UnknownCommit(false));
+    checks = checks + SelftestProofHelpers.observed(&no_commit,false,6,&empty,0,"");
+    checks = checks + SelftestProofHelpers.current(&state,"Counter",1,&seven);
+    checks = checks + SelftestSupport.expect(length(state.ledger)==1,"unknown aborted commit preserves history");
+    let yes_commit: Semantics.Observation = Semantics.transition(&program,&mut state,&one,some[Bytes]("uncertain"),none[Int](),Semantics.Delivery.UnknownCommit(true));
+    checks = checks + SelftestProofHelpers.observed(&yes_commit,true,6,&empty,0,"");
+    let eight: Seq[Int] = SelftestProofHelpers.ints(8,1);
+    checks = checks + SelftestProofHelpers.current(&state,"Counter",1,&eight);
+    checks = checks + SelftestSupport.expect(length(state.ledger)==2,"unknown committed transition persisted receipt");
+    let again: Semantics.Observation = Semantics.transition(&program,&mut state,&one,some[Bytes]("uncertain"),none[Int](),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&again,true,4,&eight,0,"");
+    return SelftestSupport.record("semantics::tests::abort_lost_reply_and_failure_leave_atomic_history",checks);
+}
+fn simultaneous_lazy() -> Int {
+    let program: Ast.Program = SelftestProofHelpers.parse("type N = Int[0, 100]; table Pair { left: N; right: N; transition swap() { set left = row.right; set right = row.left; } }");
+    let checks: Int = SelftestProofHelpers.model(&program);
+    let state: Semantics.Durable = Semantics.empty(4,4);
+    let old: Seq[Int] = SelftestProofHelpers.ints(3,7);
+    checks = checks + SelftestProofHelpers.created(Semantics.create(&program,&mut state,"Pair",4,&old,none[Int](),Semantics.Delivery.Normal),true);
+    let action: Semantics.Identity = SelftestProofHelpers.identity("Pair","swap",4,SelftestProofHelpers.no_args());
+    let observation: Semantics.Observation = Semantics.transition(&program,&mut state,&action,none[Bytes](),none[Int](),Semantics.Delivery.Normal);
+    let swapped: Seq[Int] = SelftestProofHelpers.ints(7,3);
+    checks = checks + SelftestProofHelpers.observed(&observation,true,2,&swapped,0,"");
+    checks = checks + SelftestProofHelpers.current(&state,"Pair",4,&swapped);
+    let arithmetic: Ast.Program = SelftestProofHelpers.parse("type N = Int[0, 9223372036854775807]; fn check(x: N) -> Bool { x == 0 || x + 1 > 0 }");
+    checks = checks + SelftestProofHelpers.model(&arithmetic);
+    let slots: Seq[Semantics.Slot] = seq[Semantics.Slot](1);
+    append_to[Semantics.Slot](&mut slots,Semantics.Slot {name:"x",value:Semantics.Value.Scalar(0)});
+    match Semantics.expression(&arithmetic,&at(arithmetic.functions,0).body,&slots) {
+        Result.Ok(value) => { match value { Semantics.Value.Boolean(b) => { checks = checks + SelftestSupport.expect(b,"short circuit suppresses overflowing right branch"); }, Semantics.Value.Scalar(n) => { return fail[Int]("expected Boolean value"); }, Semantics.Value.Variant(v) => { return fail[Int]("expected Boolean value"); } } },
+        Result.Err(f) => { return fail[Int]("lazy true branch failed"); }
+    }
+    set_at[Semantics.Slot](&mut slots,0,Semantics.Slot {name:"x",value:Semantics.Value.Scalar(9223372036854775807)});
+    match Semantics.expression(&arithmetic,&at(arithmetic.functions,0).body,&slots) {
+        Result.Err(f) => { checks = checks + SelftestSupport.expect(SelftestProofHelpers.failure(&f,6,""),"right arithmetic overflow is checked"); },
+        Result.Ok(v) => { return fail[Int]("overflowed addition returned a value"); }
+    }
+    return SelftestSupport.record("semantics::tests::simultaneous_swap_and_checked_lazy_arithmetic",checks);
+}
+fn eager_contracts() -> Int {
+    let source: Bytes = "type N = Int[0, 9223372036854775807]; fn ignored(a: N, b: N) -> N { require positive: a > 0; ensure same: result == a; a } fn overflow() -> N { 9223372036854775807 + 1 } fn eager() -> N { ignored(1, overflow()) } fn denied() -> N { ignored(0, 1) } fn lazy() -> Bool { false && overflow() > 0 } fn badpost(x: N) -> N { ensure higher: result > x; x } fn failedpost() -> N { badpost(1) }";
+    let program: Ast.Program = SelftestProofHelpers.parse(source);
+    let checks: Int = SelftestProofHelpers.model(&program);
+    checks = checks + SelftestProofHelpers.expression(&program,2,-6,0,"");
+    checks = checks + SelftestProofHelpers.expression(&program,3,-5,0,"positive");
+    checks = checks + SelftestProofHelpers.expression(&program,4,2,0,"");
+    checks = checks + SelftestProofHelpers.expression(&program,6,-5,0,"higher");
+    return SelftestSupport.record("semantics::tests::pure_contracts_and_unused_failing_argument_preserve_eager_calls",checks);
+}
+fn failure_order() -> Int {
+    let source: Bytes = "type N = Int[0, 9223372036854775807]; fn check(a: N, b: N) -> N { require first: a > 0; require second: b > 0; ensure post_first: result > 0; ensure post_second: result > 1; a } fn overflow() -> N { 9223372036854775807 + 1 } fn first() -> N { check(0, 0) } fn second() -> N { check(1, 0) } fn eager() -> N { check(0, overflow()) } fn lazy() -> Bool { false && eager() > 0 } fn post_first() -> N { check(1, 1) } fn masked() -> N { require early: false; require later: overflow() > 0; 0 } fn masked_call() -> N { masked() }";
+    let program: Ast.Program = SelftestProofHelpers.parse(source);
+    let checks: Int = SelftestProofHelpers.model(&program);
+    checks = checks + SelftestProofHelpers.expression(&program,2,-5,0,"first");
+    checks = checks + SelftestProofHelpers.expression(&program,3,-5,0,"second");
+    checks = checks + SelftestProofHelpers.expression(&program,4,-6,0,"");
+    checks = checks + SelftestProofHelpers.expression(&program,5,2,0,"");
+    checks = checks + SelftestProofHelpers.expression(&program,6,-5,0,"post_second");
+    checks = checks + SelftestProofHelpers.expression(&program,8,-5,0,"early");
+    let post: Ast.Program = SelftestProofHelpers.parse("type N = Int[0, 10]; fn post(x: N) -> N { ensure first: result > 1; ensure second: result > 2; x } fn call() -> N { post(1) }");
+    checks = checks + SelftestProofHelpers.model(&post);
+    checks = checks + SelftestProofHelpers.expression(&post,1,-5,0,"first");
+    return SelftestSupport.record("semantics::tests::ordered_failures_do_not_evaluate_later_contracts_or_unused_arguments",checks);
+}
+fn nominal_variants() -> Int {
+    let source: Bytes = "enum State { Open, Closed } type Maybe = Option[State]; fn close(state: State) -> State { require open: state != State.Closed; ensure closed: result == State.Closed; State.Closed } fn accepted() -> State { close(State.Open) } fn denied() -> State { close(State.Closed) } fn absent() -> Maybe { Maybe.None }";
+    let program: Ast.Program = SelftestProofHelpers.parse(source);
+    let checks: Int = SelftestProofHelpers.model(&program);
+    checks = checks + SelftestProofHelpers.variant(&program,1,"State","Closed");
+    checks = checks + SelftestProofHelpers.expression(&program,2,-5,0,"open");
+    checks = checks + SelftestProofHelpers.variant(&program,3,"Maybe","None");
+    return SelftestSupport.record("semantics::tests::nullary_variants_preserve_enum_contracts_and_option_absence",checks);
+}
+fn current_owner() -> Int {
+    let source: Bytes = "type Owner = Int[0, 100]; type Count = Int[0, 10]; table Private { owner: Owner; count: Count; owned by owner; keyed transition add(q: Count) { require room: q <= 10 - row.count; set count = row.count + q; } }";
+    let program: Ast.Program = SelftestProofHelpers.parse(source);
+    let checks: Int = SelftestProofHelpers.model(&program);
+    let state: Semantics.Durable = Semantics.empty(4,4);
+    let initial: Seq[Int] = SelftestProofHelpers.ints(1,0);
+    let empty: Seq[Int] = SelftestProofHelpers.no_args();
+    checks = checks + SelftestProofHelpers.denied(Semantics.create(&program,&mut state,"Private",1,&initial,some[Int](2),Semantics.Delivery.Normal),3);
+    checks = checks + SelftestSupport.expect(length(state.rows)==0,"unauthorized create does not publish a row");
+    checks = checks + SelftestProofHelpers.created(Semantics.create(&program,&mut state,"Private",1,&initial,some[Int](1),Semantics.Delivery.Normal),true);
+    let identity: Semantics.Identity = SelftestProofHelpers.identity("Private","add",1,SelftestProofHelpers.args(3));
+    let expected: Seq[Int] = SelftestProofHelpers.ints(1,3);
+    let fresh: Semantics.Observation = Semantics.transition(&program,&mut state,&identity,some[Bytes]("k"),some[Int](1),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&fresh,true,3,&expected,0,"");
+    let forbidden: Semantics.Observation = Semantics.transition(&program,&mut state,&identity,some[Bytes]("k"),some[Int](2),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&forbidden,false,5,&empty,3,"");
+    checks = checks + SelftestSupport.expect(length(state.ledger)==1,"denied replay does not consume another key");
+    checks = checks + SelftestProofHelpers.current(&state,"Private",1,&expected);
+    let replay: Semantics.Observation = Semantics.transition(&program,&mut state,&identity,some[Bytes]("k"),some[Int](1),Semantics.Delivery.Normal);
+    checks = checks + SelftestProofHelpers.observed(&replay,true,4,&expected,0,"");
+    return SelftestSupport.record("semantics::tests::owned_replay_requires_current_owner_and_does_not_consume_denied_key",checks);
+}
+fn reject_unmodeled() -> Int {
+    let sources: Seq[Bytes] = seq[Bytes](8);
+    append_to[Bytes](&mut sources,"enum State { Open } fn invalid() -> State { State.Missing }");
+    append_to[Bytes](&mut sources,"type N = Decimal[2, 0, 100];");
+    append_to[Bytes](&mut sources,"type N = Int[0, 10]; fn f() -> N { narrow[N](1) }");
+    append_to[Bytes](&mut sources,"type N = Int[0, 10]; table T { version 1; amount: N; }");
+    append_to[Bytes](&mut sources,"type N = Int[0, 10]; table T { audit; amount: N; }");
+    append_to[Bytes](&mut sources,"type N = Int[0, 10]; table T { tenant by tenant_id; tenant_id: N; }");
+    append_to[Bytes](&mut sources,"type N = Int[0, 10]; coordinator Leader { permit role 0; } table T { owned by owner_id; tenant by owner_id; owner_id: N; fenced Leader transition add(n: N) { set owner_id = n; } }");
+    append_to[Bytes](&mut sources,"type N = Int[0, 10]; transaction transfer_rows(a: T, b: T)(n: N) { set a.amount = n; }");
+    let checks: Int = 0;
+    for i in 0..length(sources) {
+        let input: Bytes = slice(at(sources,i),0,length(&at(sources,i)),length(&at(sources,i)));
+        let program: Ast.Program = SelftestProofHelpers.parse(input);
+        checks = checks + SelftestProofHelpers.rejected_model(&program);
+    }
+    return SelftestSupport.record("semantics::tests::original_abstract_model_rejects_unmodeled_source_before_execution",checks);
+}
+pub fn run() -> Int {
+    let receipts: Int = 0;
+    receipts = receipts + keyed_history();
+    receipts = receipts + atomic_history();
+    receipts = receipts + simultaneous_lazy();
+    receipts = receipts + eager_contracts();
+    receipts = receipts + failure_order();
+    receipts = receipts + nominal_variants();
+    receipts = receipts + current_owner();
+    receipts = receipts + reject_unmodeled();
+    return receipts;
+}

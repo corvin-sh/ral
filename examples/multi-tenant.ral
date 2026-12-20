@@ -1,0 +1,19 @@
+type Owner = Int[0, 1000000];
+type Tenant = Int[0, 1000000];
+type Units = Int[0, 1000];
+
+table Inventory {
+    owner_id: Owner;
+    tenant_id: Tenant;
+    stock: Units;
+    owned by owner_id;
+    tenant by tenant_id;
+    permit read role 1;
+    permit write role 1;
+    permit read role 2 when stock = 5;
+    keyed transition reserve(q: Units) {
+        require positive: q > 0;
+        require enough: row.stock >= q;
+        set stock = row.stock - q;
+    }
+}

@@ -1,0 +1,35 @@
+module ReifyCore;
+import "compiler/coreparser.ral";
+import "compiler/corereify.ral";
+import "stdlib/buffers.ral";
+
+// The source argument is relative to the existing read-only SOURCE_ROOT
+// grant. host_read retains its path/size checks and operational diagnostics.
+// No imports are loaded: this exports exactly the parsed source module.
+pub fn main() -> Int {
+    if arg_count() != 2 {
+        host_stderr("usage: reifycore SOURCE\n");
+        return 2;
+    } else {}
+    let path: Bytes = arg(1,4096);
+    if length(&path) == 0 {
+        host_stderr("reifycore: SOURCE must be a source-root-relative path\n");
+        return 2;
+    } else {}
+    let source: Bytes = host_read(&path,8388608);
+    match CoreParser.parse(source) {
+        Result.Err(reason) => {
+            let diagnostic: Bytes = bytes(length(&reason)+13);
+            Buffers.append(&mut diagnostic,"reifycore: ");
+            Buffers.append(&mut diagnostic,&reason);
+            Buffers.append(&mut diagnostic,"\n");
+            host_stderr(&diagnostic);
+            return 1;
+        },
+        Result.Ok(unit) => {
+            let expression: Bytes = CoreReify.emit(&unit);
+            write(&expression);
+            return 0;
+        }
+    }
+}

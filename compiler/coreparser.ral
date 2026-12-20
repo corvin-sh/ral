@@ -1,0 +1,815 @@
+module CoreParser;
+import "compiler/coreast.ral";
+import "compiler/corelex.ral";
+import "stdlib/buffers.ral";
+import "stdlib/numbers.ral";
+import "stdlib/symbols.ral";
+
+record State { unit: CoreAst.Module; tokens: Seq[CoreLex.Token]; cursor: Int; depth: Int; error: Bytes; capacity: Int; }
+record TypeFrame { kind: Int; first: CoreAst.TypeId; line: Int; }
+record UnaryFrame { minimum: Int; op: CoreAst.Span; mutable: Bool; }
+record BinaryFrame { minimum: Int; left: CoreAst.ExprId; op: CoreAst.Span; }
+record CallFrame {
+    minimum: Int; name: CoreAst.Name; generics: Seq[CoreAst.TypeId];
+    arguments: Seq[CoreAst.ExprId]; line: Int;
+}
+record RecordFrame {
+    minimum: Int; name: CoreAst.Name; fields: Seq[CoreAst.NamedValue];
+    key: CoreAst.Span; line: Int;
+}
+variant ExprFrame {
+    Unary(UnaryFrame), Group(Int), Binary(BinaryFrame),
+    Call(CallFrame), Record(RecordFrame)
+}
+record BlockFrame {
+    statements: Seq[CoreAst.StmtId]; kind: Int; line: Int; synthetic: Bool;
+    condition: CoreAst.ExprId; name: CoreAst.Span;
+    yes: CoreAst.BlockId; arms: Seq[CoreAst.MatchArm];
+    case_name: CoreAst.Name; binder: Option[CoreAst.Span];
+}
+
+fn empty_span() -> CoreAst.Span { return CoreAst.Span {start:0,length:0,line:0}; }
+fn copy_span(span: &CoreAst.Span) -> CoreAst.Span {
+    return CoreAst.Span {start:span.start,length:span.length,line:span.line};
+}
+fn dummy_type() -> CoreAst.TypeId { return CoreAst.TypeId {index:0}; }
+fn dummy_expr() -> CoreAst.ExprId { return CoreAst.ExprId {index:0}; }
+fn dummy_block() -> CoreAst.BlockId { return CoreAst.BlockId {index:0}; }
+fn tok(s: &State) -> CoreAst.Span {
+    let p: Int = s.cursor;
+    return CoreAst.Span {start:at(s.tokens,p).start,length:at(s.tokens,p).length,line:at(s.tokens,p).line};
+}
+fn kind(s: &State) -> Int { return at(s.tokens,s.cursor).kind; }
+fn next_kind(s: &State) -> Int {
+    if s.cursor + 1 >= length(s.tokens) { return 0; } else { }
+    return at(s.tokens,s.cursor + 1).kind;
+}
+fn code_at(s: &State, index: Int, code: Int) -> Bool {
+    if index < 0 || index >= length(s.tokens) { return false; } else { }
+    return at(s.tokens,index).code == code;
+}
+fn next_code(s: &State, code: Int) -> Bool { return code_at(s,s.cursor + 1,code); }
+fn advance(s: &mut State) -> Int {
+    let p: Int = s.cursor;
+    if p + 1 < length(s.tokens) { s.cursor = p + 1; } else { }
+    return p;
+}
+fn take(s: &mut State, code: Int) -> Bool {
+    if at(s.tokens,s.cursor).code == code { advance(s); return true; } else { return false; }
+}
+fn bad(s: &State) -> Bool { return length(s.error) > 0; }
+fn syntax_error(s: &mut State, text: &Bytes) -> Int {
+    if !bad(s) {
+        Buffers.append(&mut s.error,&"line ");
+        let digits: Bytes = Numbers.format_i64(at(s.tokens,s.cursor).line,24);
+        Buffers.append(&mut s.error,&digits);
+        Buffers.append(&mut s.error,&": ");
+        Buffers.append(&mut s.error,text);
+    } else { }
+    return 0;
+}
+fn need(s: &mut State, code: Int, text: &Bytes) -> Int {
+    let matches: Bool = at(s.tokens,s.cursor).code == code;
+    if matches && code == -2 {
+        matches = Buffers.range_equal(&s.unit.source,at(s.tokens,s.cursor).start,
+            at(s.tokens,s.cursor).length,text,0,length(text));
+    }
+    if matches { advance(s); } else { syntax_error(s,text); }
+    return 0;
+}
+fn reserved(s: &State) -> Bool {
+    let code: Int = at(s.tokens,s.cursor).code;
+    return code >= 256 && code <= 272;
+}
+fn identifier(s: &mut State) -> CoreAst.Span {
+    if kind(s) != 1 || reserved(s) { syntax_error(s,&"expected identifier"); return empty_span(); } else { }
+    let result: CoreAst.Span = tok(s);
+    advance(s);
+    return result;
+}
+fn same_span(s: &State, a: &CoreAst.Span, b: &CoreAst.Span) -> Bool {
+    return Buffers.range_equal(&s.unit.source,a.start,a.length,&s.unit.source,b.start,b.length);
+}
+fn add_type(s: &mut State, node: CoreAst.TypeKind, line: Int) -> CoreAst.TypeId {
+    let id: Int = length(s.unit.types);
+    append_to[CoreAst.Type](&mut s.unit.types,CoreAst.Type {kind:node,line:line});
+    return CoreAst.TypeId {index:id};
+}
+fn add_expr(s: &mut State, node: CoreAst.ExprKind, line: Int) -> CoreAst.ExprId {
+    let id: Int = length(s.unit.expressions);
+    append_to[CoreAst.Expr](&mut s.unit.expressions,CoreAst.Expr {kind:node,line:line});
+    return CoreAst.ExprId {index:id};
+}
+fn add_stmt(s: &mut State, node: CoreAst.StmtKind, line: Int) -> CoreAst.StmtId {
+    let id: Int = length(s.unit.statements);
+    append_to[CoreAst.Stmt](&mut s.unit.statements,CoreAst.Stmt {kind:node,line:line});
+    return CoreAst.StmtId {index:id};
+}
+fn enter(s: &mut State) -> Int {
+    if s.depth >= 128 { syntax_error(s,&"source nesting exceeds core limit"); return 0; } else { }
+    s.depth = s.depth + 1;
+    return 0;
+}
+fn leave(s: &mut State) -> Int {
+    s.depth = s.depth - 1;
+    return 0;
+}
+
+// Iterative reduction of generic type constructors. Each frame owns its first
+// Result argument (if any); no RAL function recursively invokes itself.
+fn type_value(s: &mut State) -> CoreAst.TypeId {
+    enter(s);
+    let stack: Seq[TypeFrame] = seq[TypeFrame](128);
+    let current: CoreAst.TypeId = dummy_type();
+    let reading: Bool = true;
+    loop s.capacity * 4 + 512 {
+        if bad(s) { break; } else { }
+        if reading {
+            let first: CoreAst.Span = identifier(s);
+            let line: Int = first.line;
+            let builtin: Int = 0;
+            if first.length == 3 && Buffers.range_equal(&s.unit.source,first.start,first.length,&"Int",0,3) { builtin = 1; }
+            else if first.length == 4 && Buffers.range_equal(&s.unit.source,first.start,first.length,&"Bool",0,4) { builtin = 2; }
+            else if first.length == 5 && Buffers.range_equal(&s.unit.source,first.start,first.length,&"Bytes",0,5) { builtin = 3; }
+            else if first.length == 7 && Buffers.range_equal(&s.unit.source,first.start,first.length,&"Process",0,7) { builtin = 4; }
+            else if first.length == 3 && Buffers.range_equal(&s.unit.source,first.start,first.length,&"Seq",0,3) { builtin = 5; }
+            else if first.length == 6 && Buffers.range_equal(&s.unit.source,first.start,first.length,&"Option",0,6) { builtin = 6; }
+            else if first.length == 6 && Buffers.range_equal(&s.unit.source,first.start,first.length,&"Result",0,6) { builtin = 7; } else { }
+            if (at(s.tokens,s.cursor).code == 46) { builtin = 0; } else { }
+            if builtin >= 5 {
+                need(s,91,&"[");
+                if length(stack) >= 127 { syntax_error(s,&"source nesting exceeds core limit"); break; } else { }
+                append_to[TypeFrame](&mut stack,TypeFrame {kind:builtin,first:dummy_type(),line:line});
+                enter(s);
+            } else if builtin == 1 { current = add_type(s,CoreAst.TypeKind.Integer,line); reading = false; }
+            else if builtin == 2 { current = add_type(s,CoreAst.TypeKind.Boolean,line); reading = false; }
+            else if builtin == 3 { current = add_type(s,CoreAst.TypeKind.ByteString,line); reading = false; }
+            else if builtin == 4 { current = add_type(s,CoreAst.TypeKind.ProcessValue,line); reading = false; }
+            else {
+                let parts: Seq[CoreAst.Span] = seq[CoreAst.Span](2);
+                append_to[CoreAst.Span](&mut parts,first);
+                if take(s,46) { append_to[CoreAst.Span](&mut parts,identifier(s)); } else { }
+                current = add_type(s,CoreAst.TypeKind.Named(CoreAst.Name {parts:parts}),line);
+                reading = false;
+            }
+        } else {
+            if length(stack) == 0 { break; } else { }
+            let frame: TypeFrame = pop[TypeFrame](&mut stack);
+            if frame.kind == 7 {
+                need(s,44,&",");
+                append_to[TypeFrame](&mut stack,TypeFrame {kind:8,first:CoreAst.TypeId {index:current.index},line:frame.line});
+                reading = true;
+            } else {
+                need(s,93,&"]");
+                leave(s);
+                if frame.kind == 5 { current = add_type(s,CoreAst.TypeKind.Sequence(CoreAst.TypeId {index:current.index}),frame.line); }
+                else if frame.kind == 6 { current = add_type(s,CoreAst.TypeKind.Optional(CoreAst.TypeId {index:current.index}),frame.line); }
+                else { current = add_type(s,CoreAst.TypeKind.Outcome(CoreAst.TypePair {
+                    first:CoreAst.TypeId {index:frame.first.index},second:CoreAst.TypeId {index:current.index}}),frame.line); }
+            }
+        }
+    }
+    leave(s);
+    return current;
+}
+
+fn integer(s: &mut State) -> Int {
+    if kind(s) != 2 { syntax_error(s,&"expected decimal integer"); return 0; } else { }
+    let span: CoreAst.Span = tok(s);
+    advance(s);
+    let value: Int = 0;
+    let limit: Int = 0 - 9223372036854775807;
+    for i in 0..span.length {
+        let digit: Int = get(s.unit.source,span.start + i) - 48;
+        if value < limit / 10 || (value == limit / 10 && digit > 0 - (limit % 10)) {
+            syntax_error(s,&"integer overflow");
+            return 0;
+        } else { }
+        value = value * 10 - digit;
+    }
+    return 0 - value;
+}
+fn precedence(s: &State) -> Int {
+    if (at(s.tokens,s.cursor).code == 15996) { return 1; } else { }
+    if (at(s.tokens,s.cursor).code == 4902) { return 2; } else { }
+    if (at(s.tokens,s.cursor).code == 7869) || (at(s.tokens,s.cursor).code == 4285) { return 3; } else { }
+    if (at(s.tokens,s.cursor).code == 60) || (at(s.tokens,s.cursor).code == 7741) || (at(s.tokens,s.cursor).code == 62) || (at(s.tokens,s.cursor).code == 7997) { return 4; } else { }
+    if (at(s.tokens,s.cursor).code == 43) || (at(s.tokens,s.cursor).code == 45) { return 5; } else { }
+    if (at(s.tokens,s.cursor).code == 42) || (at(s.tokens,s.cursor).code == 47) || (at(s.tokens,s.cursor).code == 37) { return 6; } else { }
+    return 0;
+}
+fn push_expr(s: &mut State, stack: &mut Seq[ExprFrame], frame: ExprFrame) -> Int {
+    if length(stack) >= 127 || s.depth >= 128 {
+        syntax_error(s,&"source nesting exceeds core limit");
+        return 0;
+    } else { }
+    append_to[ExprFrame](&mut stack,frame);
+    enter(s);
+    return 0;
+}
+fn expression(s: &mut State, minimum: Int) -> CoreAst.ExprId {
+    enter(s);
+    let frames: Seq[ExprFrame] = seq[ExprFrame](128);
+    let min: Int = minimum;
+    let reading: Bool = true;
+    let value: CoreAst.ExprId = dummy_expr();
+    loop s.capacity * 12 + 512 {
+        if bad(s) { break; } else { }
+        if reading {
+            let start: CoreAst.Span = tok(s);
+            if take(s,38) || take(s,33) || take(s,45) {
+                let mutable: Bool = false;
+                if Buffers.range_equal(&s.unit.source,start.start,start.length,&"&",0,1) {
+                    mutable = take(s,262);
+                } else { }
+                if Buffers.range_equal(&s.unit.source,start.start,start.length,&"-",0,1) &&
+                    kind(s) == 2 && Buffers.range_equal(&s.unit.source,at(s.tokens,s.cursor).start,at(s.tokens,s.cursor).length,&"9223372036854775808",0,19) {
+                    advance(s);
+                    value = add_expr(s,CoreAst.ExprKind.Integer(0 - 9223372036854775807 - 1),start.line);
+                    reading = false;
+                } else {
+                    push_expr(s,&mut frames,ExprFrame.Unary(UnaryFrame {
+                        minimum:min,op:start,mutable:mutable}));
+                    min = 7;
+                }
+            } else if take(s,40) {
+                push_expr(s,&mut frames,ExprFrame.Group(min));
+                min = 0;
+            } else if kind(s) == 2 {
+                let n: Int = integer(s);
+                value = add_expr(s,CoreAst.ExprKind.Integer(n),start.line);
+                reading = false;
+            } else if kind(s) == 3 {
+                advance(s);
+                let text: Bytes = CoreLex.decode_literal(&s.unit.source,start.start,start.length);
+                value = add_expr(s,CoreAst.ExprKind.Text(text),start.line);
+                reading = false;
+            } else if take(s,265) {
+                value = add_expr(s,CoreAst.ExprKind.Boolean(true),start.line);
+                reading = false;
+            } else if take(s,268) {
+                value = add_expr(s,CoreAst.ExprKind.Boolean(false),start.line);
+                reading = false;
+            } else if kind(s) == 1 {
+                let first: CoreAst.Span = identifier(s);
+                let parts: Seq[CoreAst.Span] = seq[CoreAst.Span](s.capacity);
+                append_to[CoreAst.Span](&mut parts,CoreAst.Span {start:first.start,length:first.length,line:first.line});
+                let first_byte: Int = get(s.unit.source,first.start);
+                let uppercase: Bool = first_byte >= 65 && first_byte <= 90;
+                loop s.capacity + 1 {
+                    if !(at(s.tokens,s.cursor).code == 46) || next_kind(s) != 1 ||
+                        !(uppercase || code_at(s,s.cursor + 2,40) || code_at(s,s.cursor + 2,123)) { break; } else { }
+                    advance(s);
+                    append_to[CoreAst.Span](&mut parts,identifier(s));
+                }
+                if (at(s.tokens,s.cursor).code == 123) && length(parts) > 0 &&
+                    get(s.unit.source,at(parts,length(parts) - 1).start) >= 65 &&
+                    get(s.unit.source,at(parts,length(parts) - 1).start) <= 90 {
+                    advance(s);
+                    let fields: Seq[CoreAst.NamedValue] = seq[CoreAst.NamedValue](s.capacity);
+                    if take(s,125) {
+                        value = add_expr(s,CoreAst.ExprKind.Record(CoreAst.RecordValue {
+                            name:CoreAst.Name {parts:parts},fields:fields}),start.line);
+                        reading = false;
+                    } else {
+                        let key: CoreAst.Span = identifier(s);
+                        need(s,58,&":");
+                        push_expr(s,&mut frames,ExprFrame.Record(RecordFrame {
+                            minimum:min,name:CoreAst.Name {parts:parts},fields:fields,key:key,line:start.line}));
+                        min = 0;
+                    }
+                } else {
+                    let generics: Seq[CoreAst.TypeId] = seq[CoreAst.TypeId](s.capacity);
+                    if take(s,91) {
+                        loop s.capacity + 1 {
+                            if bad(s) { break; } else { }
+                            append_to[CoreAst.TypeId](&mut generics,type_value(s));
+                            if take(s,93) { break; } else { need(s,44,&","); }
+                        }
+                    } else { }
+                    if take(s,40) {
+                        let args: Seq[CoreAst.ExprId] = seq[CoreAst.ExprId](s.capacity);
+                        if take(s,41) {
+                            value = add_expr(s,CoreAst.ExprKind.Call(CoreAst.CallValue {
+                                name:CoreAst.Name {parts:parts},generics:generics,arguments:args}),start.line);
+                            reading = false;
+                        } else {
+                            push_expr(s,&mut frames,ExprFrame.Call(CallFrame {
+                                minimum:min,name:CoreAst.Name {parts:parts},generics:generics,
+                                arguments:args,line:start.line}));
+                            min = 0;
+                        }
+                    } else if length(generics) != 0 {
+                        syntax_error(s,&"type arguments require a call");
+                    } else if length(parts) > 1 {
+                        let member: CoreAst.Span = pop[CoreAst.Span](&mut parts);
+                        value = add_expr(s,CoreAst.ExprKind.Case(CoreAst.CaseValue {
+                            name:CoreAst.Name {parts:parts},member:member,
+                            payload:none[CoreAst.ExprId]()}),start.line);
+                        reading = false;
+                    } else {
+                        value = add_expr(s,CoreAst.ExprKind.Variable(first),start.line);
+                        reading = false;
+                    }
+                }
+            } else { syntax_error(s,&"expected expression"); }
+        } else {
+            if take(s,46) {
+                let field: CoreAst.Span = identifier(s);
+                let line: Int = at(s.unit.expressions,value.index).line;
+                value = add_expr(s,CoreAst.ExprKind.Field(CoreAst.FieldValue {
+                    value:CoreAst.ExprId {index:value.index},field:field}),line);
+            } else {
+                let prec: Int = precedence(s);
+                if prec != 0 && prec >= min {
+                    let op: CoreAst.Span = tok(s);
+                    advance(s);
+                    push_expr(s,&mut frames,ExprFrame.Binary(BinaryFrame {
+                        minimum:min,left:CoreAst.ExprId {index:value.index},op:op}));
+                    min = prec + 1;
+                    reading = true;
+                } else {
+                    if length(frames) == 0 { break; } else { }
+                    let frame: ExprFrame = pop[ExprFrame](&mut frames);
+                    leave(s);
+                    match frame {
+                        ExprFrame.Unary(item) => {
+                            let operator_line: Int = item.op.line;
+                            if Buffers.range_equal(&s.unit.source,item.op.start,item.op.length,&"&",0,1) {
+                                value = add_expr(s,CoreAst.ExprKind.Borrow(CoreAst.BorrowValue {
+                                    mutable:item.mutable,value:CoreAst.ExprId {index:value.index}}),item.op.line);
+                            } else {
+                                value = add_expr(s,CoreAst.ExprKind.Unary(CoreAst.UnaryValue {
+                                    op:item.op,value:CoreAst.ExprId {index:value.index}}),operator_line);
+                            }
+                            min = item.minimum;
+                        },
+                        ExprFrame.Group(parent_min) => { need(s,41,&")"); min = parent_min; },
+                        ExprFrame.Binary(item) => {
+                            let left_line: Int = at(s.unit.expressions,item.left.index).line;
+                            value = add_expr(s,CoreAst.ExprKind.Binary(CoreAst.BinaryValue {
+                                op:item.op,left:item.left,right:CoreAst.ExprId {index:value.index}}),
+                                left_line);
+                            min = item.minimum;
+                        },
+                        ExprFrame.Call(item) => {
+                            append_to[CoreAst.ExprId](&mut item.arguments,CoreAst.ExprId {index:value.index});
+                            if take(s,41) {
+                                value = add_expr(s,CoreAst.ExprKind.Call(CoreAst.CallValue {
+                                    name:item.name,generics:item.generics,arguments:item.arguments}),item.line);
+                                min = item.minimum;
+                            } else {
+                                need(s,44,&",");
+                                push_expr(s,&mut frames,ExprFrame.Call(item));
+                                min = 0;
+                                reading = true;
+                            }
+                        },
+                        ExprFrame.Record(item) => {
+                            append_to[CoreAst.NamedValue](&mut item.fields,CoreAst.NamedValue {
+                                name:item.key,value:CoreAst.ExprId {index:value.index}});
+                            if take(s,125) {
+                                value = add_expr(s,CoreAst.ExprKind.Record(CoreAst.RecordValue {
+                                    name:item.name,fields:item.fields}),item.line);
+                                min = item.minimum;
+                            } else {
+                                need(s,44,&",");
+                                let key: CoreAst.Span = identifier(s);
+                                need(s,58,&":");
+                                push_expr(s,&mut frames,ExprFrame.Record(RecordFrame {
+                                    minimum:item.minimum,name:item.name,fields:item.fields,key:key,line:item.line}));
+                                min = 0;
+                                reading = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    leave(s);
+    return value;
+}
+
+fn new_block_frame(s: &State, synthetic: Bool) -> BlockFrame {
+    return BlockFrame {statements:seq[CoreAst.StmtId](s.capacity),kind:0,line:0,synthetic:synthetic,
+        condition:dummy_expr(),name:empty_span(),yes:dummy_block(),
+        arms:seq[CoreAst.MatchArm](0),
+        case_name:CoreAst.Name {parts:seq[CoreAst.Span](0)},binder:none[CoreAst.Span]()};
+}
+fn begin_block(s: &mut State, stack: &mut Seq[BlockFrame], synthetic: Bool) -> Int {
+    if length(stack) >= 128 || s.depth >= 128 {
+        syntax_error(s,&"source nesting exceeds core limit");
+        return 0;
+    } else { }
+    enter(s);
+    if !bad(s) { append_to[BlockFrame](&mut stack,new_block_frame(s,synthetic)); } else { }
+    return 0;
+}
+fn finish_block(s: &mut State, statements: Seq[CoreAst.StmtId]) -> CoreAst.BlockId {
+    let index: Int = length(s.unit.blocks);
+    append_to[CoreAst.Block](&mut s.unit.blocks,CoreAst.Block {statements:statements});
+    return CoreAst.BlockId {index:index};
+}
+fn arm_name(s: &mut State) -> CoreAst.Name {
+    let parts: Seq[CoreAst.Span] = seq[CoreAst.Span](3);
+    append_to[CoreAst.Span](&mut parts,identifier(s));
+    need(s,46,&".");
+    append_to[CoreAst.Span](&mut parts,identifier(s));
+    if take(s,46) { append_to[CoreAst.Span](&mut parts,identifier(s)); } else { }
+    return CoreAst.Name {parts:parts};
+}
+fn block(s: &mut State) -> CoreAst.BlockId {
+    need(s,123,&"{");
+    let stack: Seq[BlockFrame] = seq[BlockFrame](128);
+    begin_block(s,&mut stack,false);
+    let completed: CoreAst.BlockId = dummy_block();
+    loop s.capacity * 8 + 512 {
+        if bad(s) || length(stack) == 0 { break; } else { }
+        let synthetic_end: Bool = at(stack,length(stack)-1).synthetic &&
+            at(stack,length(stack)-1).kind == 0 && length(at(stack,length(stack)-1).statements) != 0;
+        if synthetic_end || take(s,125) {
+            let child: BlockFrame = pop[BlockFrame](&mut stack);
+            let body: CoreAst.BlockId = finish_block(s,child.statements);
+            leave(s);
+            if length(stack) == 0 { completed = body; break; } else { }
+            let parent: BlockFrame = pop[BlockFrame](&mut stack);
+            if parent.kind == 1 {
+                if take(s,264) {
+                    let chained: Bool = (at(s.tokens,s.cursor).code == 257);
+                    if !chained { need(s,123,&"{"); }
+                    append_to[BlockFrame](&mut stack,BlockFrame {
+                        statements:parent.statements,kind:2,line:parent.line,synthetic:parent.synthetic,
+                        condition:parent.condition,name:parent.name,yes:body,arms:parent.arms,
+                        case_name:parent.case_name,binder:parent.binder});
+                    begin_block(s,&mut stack,chained);
+                } else {
+                    let empty: CoreAst.BlockId = finish_block(s,seq[CoreAst.StmtId](0));
+                    let statement: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Conditional(CoreAst.IfValue {
+                        condition:parent.condition,yes:body,no:empty}),parent.line);
+                    append_to[CoreAst.StmtId](&mut parent.statements,statement);
+                    append_to[BlockFrame](&mut stack,new_block_frame_with_statements(s,parent.statements,parent.synthetic));
+                }
+            } else if parent.kind == 2 {
+                let statement: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Conditional(CoreAst.IfValue {
+                    condition:parent.condition,yes:parent.yes,no:body}),parent.line);
+                append_to[CoreAst.StmtId](&mut parent.statements,statement);
+                append_to[BlockFrame](&mut stack,new_block_frame_with_statements(s,parent.statements,parent.synthetic));
+            } else if parent.kind == 3 {
+                let statement: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Iterate(CoreAst.ForValue {
+                    name:parent.name,limit:parent.condition,body:body}),parent.line);
+                append_to[CoreAst.StmtId](&mut parent.statements,statement);
+                append_to[BlockFrame](&mut stack,new_block_frame_with_statements(s,parent.statements,parent.synthetic));
+            } else if parent.kind == 4 {
+                let statement: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.BoundedLoop(CoreAst.LoopValue {
+                    limit:parent.condition,body:body}),parent.line);
+                append_to[CoreAst.StmtId](&mut parent.statements,statement);
+                append_to[BlockFrame](&mut stack,new_block_frame_with_statements(s,parent.statements,parent.synthetic));
+            } else if parent.kind == 5 {
+                append_to[CoreAst.MatchArm](&mut parent.arms,CoreAst.MatchArm {
+                    case_name:parent.case_name,binder:parent.binder,body:body});
+                if take(s,44) { } else { }
+                if take(s,125) {
+                    let statement: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Match(CoreAst.MatchValue {
+                        value:parent.condition,arms:parent.arms}),parent.line);
+                    append_to[CoreAst.StmtId](&mut parent.statements,statement);
+                    append_to[BlockFrame](&mut stack,new_block_frame_with_statements(s,parent.statements,parent.synthetic));
+                } else {
+                    let arm: CoreAst.Name = arm_name(s);
+                    let binder: Option[CoreAst.Span] = none[CoreAst.Span]();
+                    if take(s,40) { binder = some[CoreAst.Span](identifier(s)); need(s,41,&")"); } else { }
+                    need(s,7870,&"=>");
+                    need(s,123,&"{");
+                    append_to[BlockFrame](&mut stack,BlockFrame {
+                        statements:parent.statements,kind:5,line:parent.line,condition:parent.condition,synthetic:parent.synthetic,
+                        name:parent.name,yes:parent.yes,arms:parent.arms,case_name:arm,binder:binder});
+                    begin_block(s,&mut stack,false);
+                }
+            } else { syntax_error(s,&"invalid parser continuation"); }
+        } else {
+            if (at(s.tokens,s.cursor).code == 0) { syntax_error(s,&"unterminated block"); break; } else { }
+            let parent: BlockFrame = pop[BlockFrame](&mut stack);
+            let line: Int = at(s.tokens,s.cursor).line;
+            if take(s,260) {
+                let variable: CoreAst.Span = identifier(s);
+                need(s,58,&":");
+                let ty: CoreAst.TypeId = type_value(s);
+                need(s,61,&"=");
+                let value: CoreAst.ExprId = expression(s,0);
+                need(s,59,&";");
+                let stmt: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Let(CoreAst.LetValue {
+                    name:variable,ty:ty,value:value}),line);
+                append_to[CoreAst.StmtId](&mut parent.statements,stmt);
+                append_to[BlockFrame](&mut stack,parent);
+            } else if take(s,271) {
+                let value: CoreAst.ExprId = expression(s,0);
+                need(s,59,&";");
+                let stmt: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Return(value),line);
+                append_to[CoreAst.StmtId](&mut parent.statements,stmt);
+                append_to[BlockFrame](&mut stack,parent);
+            } else if take(s,257) {
+                let condition: CoreAst.ExprId = expression(s,0);
+                need(s,123,&"{");
+                append_to[BlockFrame](&mut stack,BlockFrame {
+                    statements:parent.statements,kind:1,line:line,condition:condition,synthetic:parent.synthetic,
+                    name:parent.name,yes:parent.yes,arms:parent.arms,
+                    case_name:parent.case_name,binder:parent.binder});
+                begin_block(s,&mut stack,false);
+            } else if take(s,261) {
+                let variable: CoreAst.Span = identifier(s);
+                need(s,258,&"in");
+                need(s,-2,&"0");
+                need(s,5934,&"..");
+                let limit: CoreAst.ExprId = expression(s,0);
+                need(s,123,&"{");
+                append_to[BlockFrame](&mut stack,BlockFrame {
+                    statements:parent.statements,kind:3,line:line,condition:limit,synthetic:parent.synthetic,
+                    name:variable,yes:parent.yes,arms:parent.arms,
+                    case_name:parent.case_name,binder:parent.binder});
+                begin_block(s,&mut stack,false);
+            } else if take(s,263) {
+                let limit: CoreAst.ExprId = expression(s,0);
+                need(s,123,&"{");
+                append_to[BlockFrame](&mut stack,BlockFrame {
+                    statements:parent.statements,kind:4,line:line,condition:limit,synthetic:parent.synthetic,
+                    name:parent.name,yes:parent.yes,arms:parent.arms,
+                    case_name:parent.case_name,binder:parent.binder});
+                begin_block(s,&mut stack,false);
+            } else if take(s,266) {
+                need(s,59,&";");
+                let stmt: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Break,line);
+                append_to[CoreAst.StmtId](&mut parent.statements,stmt);
+                append_to[BlockFrame](&mut stack,parent);
+            } else if take(s,272) {
+                need(s,59,&";");
+                let stmt: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Continue,line);
+                append_to[CoreAst.StmtId](&mut parent.statements,stmt);
+                append_to[BlockFrame](&mut stack,parent);
+            } else if take(s,267) {
+                let value: CoreAst.ExprId = expression(s,0);
+                need(s,123,&"{");
+                if take(s,125) {
+                    let stmt: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Match(CoreAst.MatchValue {
+                        value:value,arms:seq[CoreAst.MatchArm](0)}),line);
+                    append_to[CoreAst.StmtId](&mut parent.statements,stmt);
+                    append_to[BlockFrame](&mut stack,parent);
+                } else {
+                    let arm: CoreAst.Name = arm_name(s);
+                    let binder: Option[CoreAst.Span] = none[CoreAst.Span]();
+                    if take(s,40) { binder = some[CoreAst.Span](identifier(s)); need(s,41,&")"); } else { }
+                    need(s,7870,&"=>");
+                    need(s,123,&"{");
+                    append_to[BlockFrame](&mut stack,BlockFrame {
+                        statements:parent.statements,kind:5,line:line,condition:value,synthetic:parent.synthetic,
+                        name:parent.name,yes:parent.yes,arms:seq[CoreAst.MatchArm](s.capacity),
+                        case_name:arm,binder:binder});
+                    begin_block(s,&mut stack,false);
+                }
+            } else if kind(s) == 1 && next_code(s,61) {
+                let variable: CoreAst.Span = identifier(s);
+                need(s,61,&"=");
+                let value: CoreAst.ExprId = expression(s,0);
+                need(s,59,&";");
+                let stmt: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Assign(CoreAst.Assignment {
+                    name:variable,value:value}),line);
+                append_to[CoreAst.StmtId](&mut parent.statements,stmt);
+                append_to[BlockFrame](&mut stack,parent);
+            } else {
+                let target: CoreAst.ExprId = expression(s,0);
+                if take(s,61) {
+                    let field: Bool = false;
+                    match at(s.unit.expressions,target.index).kind {
+                        CoreAst.ExprKind.Field(_) => { field = true; },
+                        CoreAst.ExprKind.Integer(_) => {}, CoreAst.ExprKind.Boolean(_) => {},
+                        CoreAst.ExprKind.Text(_) => {}, CoreAst.ExprKind.Variable(_) => {},
+                        CoreAst.ExprKind.Borrow(_) => {}, CoreAst.ExprKind.Record(_) => {},
+                        CoreAst.ExprKind.Call(_) => {}, CoreAst.ExprKind.Case(_) => {},
+                        CoreAst.ExprKind.Unary(_) => {}, CoreAst.ExprKind.Binary(_) => {}
+                    }
+                    if !field { syntax_error(s,&"field assignment requires a named record field"); } else { }
+                    let value: CoreAst.ExprId = expression(s,0);
+                    need(s,59,&";");
+                    let stmt: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.AssignField(CoreAst.FieldAssignment {
+                        target:target,value:value}),line);
+                    append_to[CoreAst.StmtId](&mut parent.statements,stmt);
+                } else {
+                    need(s,59,&";");
+                    let stmt: CoreAst.StmtId = add_stmt(s,CoreAst.StmtKind.Evaluate(target),line);
+                    append_to[CoreAst.StmtId](&mut parent.statements,stmt);
+                }
+                append_to[BlockFrame](&mut stack,parent);
+            }
+        }
+    }
+    return completed;
+}
+fn new_block_frame_with_statements(s: &State, statements: Seq[CoreAst.StmtId], synthetic: Bool) -> BlockFrame {
+    return BlockFrame {statements:statements,kind:0,line:0,synthetic:synthetic,
+        condition:dummy_expr(),name:empty_span(),yes:dummy_block(),
+        arms:seq[CoreAst.MatchArm](0),
+        case_name:CoreAst.Name {parts:seq[CoreAst.Span](0)},binder:none[CoreAst.Span]()};
+}
+
+fn parse_fields(s: &mut State) -> Seq[CoreAst.Field] {
+    let fields: Seq[CoreAst.Field] = seq[CoreAst.Field](s.capacity);
+    need(s,123,&"{");
+    loop s.capacity + 1 {
+        if bad(s) || take(s,125) { break; } else { }
+        let key: CoreAst.Span = identifier(s);
+        for i in 0..length(fields) {
+            if same_span(s,&key,&at(fields,i).name) { syntax_error(s,&"duplicate field"); break; } else { }
+        }
+        need(s,58,&":");
+        let ty: CoreAst.TypeId = type_value(s);
+        need(s,59,&";");
+        append_to[CoreAst.Field](&mut fields,CoreAst.Field {name:key,ty:ty});
+    }
+    return fields;
+}
+fn parse_variant(s: &mut State, public: Bool) -> Int {
+    let title: CoreAst.Span = identifier(s);
+    need(s,123,&"{");
+    let cases: Seq[CoreAst.VariantCase] = seq[CoreAst.VariantCase](s.capacity);
+    loop s.capacity + 1 {
+        if bad(s) || take(s,125) { break; } else { }
+        let member: CoreAst.Span = identifier(s);
+        let payload: Option[CoreAst.TypeId] = none[CoreAst.TypeId]();
+        if take(s,40) {
+            payload = some[CoreAst.TypeId](type_value(s));
+            need(s,41,&")");
+        } else { }
+        append_to[CoreAst.VariantCase](&mut cases,CoreAst.VariantCase {name:member,payload:payload});
+        if take(s,125) { break; } else { need(s,44,&","); }
+    }
+    append_to[CoreAst.VariantDecl](&mut s.unit.variants,CoreAst.VariantDecl {
+        name:title,public:public,cases:cases});
+    return 0;
+}
+fn parse_function(s: &mut State, public: Bool) -> Int {
+    let title: CoreAst.Span = identifier(s);
+    need(s,40,&"(");
+    let params: Seq[CoreAst.Parameter] = seq[CoreAst.Parameter](s.capacity);
+    if !take(s,41) {
+        loop s.capacity + 1 {
+            if bad(s) { break; } else { }
+            let name: CoreAst.Span = identifier(s);
+            need(s,58,&":");
+            let mode: Int = 0;
+            if take(s,38) {
+                if take(s,262) { mode = 2; } else { mode = 1; }
+            } else { }
+            let ty: CoreAst.TypeId = type_value(s);
+            append_to[CoreAst.Parameter](&mut params,CoreAst.Parameter {name:name,ty:ty,mode:mode});
+            if take(s,41) { break; } else { need(s,44,&","); }
+        }
+    } else { }
+    need(s,5822,&"->");
+    let result: CoreAst.TypeId = type_value(s);
+    let body: CoreAst.BlockId = block(s);
+    append_to[CoreAst.Function](&mut s.unit.functions,CoreAst.Function {
+        name:title,public:public,parameters:params,result:result,body:body});
+    return 0;
+}
+
+pub fn is_source(source: &Bytes) -> Bool {
+    if !CoreLex.valid_utf8(source) { return false; } else { }
+    let size: Int = length(source);
+    let p: Int = 0;
+    loop size + 1 {
+        loop size + 1 {
+            if p == size { return false; } else { }
+            let c: Int = get(source,p);
+            if c == 32 || (c >= 9 && c <= 13) { p = p + 1; } else { break; }
+        }
+        if p + 1 < size && get(source,p) == 47 && get(source,p + 1) == 47 {
+            p = p + 2;
+            loop size + 1 {
+                if p == size { return false; } else { }
+                if get(source,p) == 10 { p = p + 1; break; } else { p = p + 1; }
+            }
+        } else { break; }
+    }
+    if p + 6 > size || !Buffers.range_equal(source,p,6,&"module",0,6) { return false; } else { }
+    p = p + 6;
+    if p < size {
+        let c: Int = get(source,p);
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) || c == 95 { return false; } else { }
+    } else { }
+    loop size + 1 {
+        if p == size { return false; } else { }
+        let c: Int = get(source,p);
+        if c == 32 || (c >= 9 && c <= 13) { p = p + 1; } else { break; }
+    }
+    if p == size { return false; } else { }
+    let start: Int = get(source,p);
+    if !((start >= 65 && start <= 90) || (start >= 97 && start <= 122) || start == 95) { return false; } else { }
+    p = p + 1;
+    loop size + 1 {
+        if p == size { return false; } else { }
+        let c: Int = get(source,p);
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) || c == 95 { p = p + 1; } else { break; }
+    }
+    loop size + 1 {
+        if p == size { return false; } else { }
+        let c: Int = get(source,p);
+        if c == 32 || (c >= 9 && c <= 13) { p = p + 1; } else { break; }
+    }
+    return get(source,p) == 59;
+}
+
+fn empty_index() -> CoreAst.NameIndex {
+    return CoreAst.NameIndex {symbols:Symbols.new(0,0),declarations:seq[Int](0)};
+}
+
+// Build once after parsing; 0 indexes functions, 1 records, 2 variants.
+fn declaration_index(unit: &CoreAst.Module, kind: Int) -> CoreAst.NameIndex {
+    let count: Int = length(&unit.functions);
+    if kind == 1 { count = length(&unit.records); }
+    else if kind == 2 { count = length(&unit.variants); }
+    let names: Symbols.Table = Symbols.new(count,length(&unit.source));
+    let declarations: Seq[Int] = seq[Int](count);
+    for i in 0..count {
+        let start: Int = 0;
+        let size: Int = 0;
+        if kind == 0 {
+            start = at(&unit.functions,i).name.start; size = at(&unit.functions,i).name.length;
+        } else if kind == 1 {
+            start = at(&unit.records,i).name.start; size = at(&unit.records,i).name.length;
+        } else {
+            start = at(&unit.variants,i).name.start; size = at(&unit.variants,i).name.length;
+        }
+        let id: Int = Symbols.intern(&mut names,&unit.source,start,size);
+        if id == length(&declarations) { append_to[Int](&mut declarations,i); }
+    }
+    return CoreAst.NameIndex {symbols:names,declarations:declarations};
+}
+
+pub fn parse(source: Bytes) -> Result[CoreAst.Module,Bytes] {
+    let scanned: Result[Seq[CoreLex.Token],Bytes] = CoreLex.scan(&source);
+    match scanned {
+        Result.Err(message) => { return err[CoreAst.Module,Bytes](message); },
+        Result.Ok(tokens) => {
+            let capacity: Int = length(source) + 1;
+            let title: CoreAst.Span = empty_span();
+            if length(tokens) > 1 {
+                title = CoreAst.Span {start:at(tokens,1).start,length:at(tokens,1).length,
+                    line:at(tokens,1).line};
+            } else { }
+            let unit: CoreAst.Module = CoreAst.Module {
+                source:source,name:title,imports:seq[Bytes](capacity),
+                types:seq[CoreAst.Type](capacity),expressions:seq[CoreAst.Expr](capacity),
+                statements:seq[CoreAst.Stmt](capacity),blocks:seq[CoreAst.Block](capacity),
+                records:seq[CoreAst.RecordDecl](capacity),variants:seq[CoreAst.VariantDecl](capacity),
+                functions:seq[CoreAst.Function](capacity),
+                function_names:empty_index(),record_names:empty_index(),variant_names:empty_index()};
+            let state: State = State {unit:unit,tokens:tokens,cursor:0,depth:0,
+                error:bytes(512),capacity:capacity};
+            append_to[CoreAst.Type](&mut state.unit.types,CoreAst.Type {
+                kind:CoreAst.TypeKind.Integer,line:0});
+            append_to[CoreAst.Expr](&mut state.unit.expressions,CoreAst.Expr {
+                kind:CoreAst.ExprKind.Boolean(false),line:0});
+            append_to[CoreAst.Block](&mut state.unit.blocks,CoreAst.Block {
+                statements:seq[CoreAst.StmtId](0)});
+            need(&mut state,269,&"module");
+            identifier(&mut state);
+            need(&mut state,59,&";");
+            loop capacity + 1 {
+                if bad(&state) || (at(&state.tokens,state.cursor).code == 0) { break; } else { }
+                if take(&mut state,270) {
+                    if kind(&state) != 3 { syntax_error(&mut state,&"import requires quoted relative path"); break; } else { }
+                    let path: CoreAst.Span = tok(&state);
+                    advance(&mut state);
+                    let decoded: Bytes = CoreLex.decode_literal(&state.unit.source,path.start,path.length);
+                    append_to[Bytes](&mut state.unit.imports,decoded);
+                    need(&mut state,59,&";");
+                } else {
+                    let public: Bool = take(&mut state,259);
+                    if take(&mut state,273) {
+                        let record_name: CoreAst.Span = identifier(&mut state);
+                        let fields: Seq[CoreAst.Field] = parse_fields(&mut state);
+                        append_to[CoreAst.RecordDecl](&mut state.unit.records,CoreAst.RecordDecl {
+                            name:record_name,public:public,fields:fields});
+                    } else if take(&mut state,274) {
+                        parse_variant(&mut state,public);
+                    } else {
+                        need(&mut state,256,&"fn");
+                        if bad(&state) { break; } else { }
+                        parse_function(&mut state,public);
+                    }
+                }
+            }
+            if bad(&state) { return err[CoreAst.Module,Bytes](state.error); } else { }
+            let function_names: CoreAst.NameIndex = declaration_index(&state.unit,0);
+            let record_names: CoreAst.NameIndex = declaration_index(&state.unit,1);
+            let variant_names: CoreAst.NameIndex = declaration_index(&state.unit,2);
+            return ok[CoreAst.Module,Bytes](CoreAst.Module {
+                source:state.unit.source,name:state.unit.name,imports:state.unit.imports,
+                types:state.unit.types,expressions:state.unit.expressions,
+                statements:state.unit.statements,blocks:state.unit.blocks,
+                records:state.unit.records,variants:state.unit.variants,functions:state.unit.functions,
+                function_names:function_names,record_names:record_names,variant_names:variant_names});
+        }
+    }
+}

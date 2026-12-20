@@ -1,0 +1,8 @@
+type Units = Int[0, 10];
+variant Outcome { Accepted(Units), Insufficient(Units), Closed }
+fn invalid(outcome: Outcome) -> Units {
+    match outcome {
+        Outcome.Accepted(value) => value,
+        Outcome.Insufficient(previous) => previous
+    }
+}

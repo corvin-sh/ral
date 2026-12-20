@@ -1,0 +1,21 @@
+# RAL
+
+> RAL (Restricted API Language) is a restricted language for stateful APIs. The compiler, `ralc`, proves every program's guards, contracts and invariants with the Z3 solver and rejects programs it cannot prove; accepted programs compile to native HTTP + SQLite services. Version 0.1 is a research release.
+
+## Docs
+
+- [README](https://github.com/corvin-sh/ral/blob/main/README.md): what RAL is, install, quickstart, status
+- [AGENTS.md](https://github.com/corvin-sh/ral/blob/main/AGENTS.md): how to build, check and read rejections; the rules that matter
+- [DESIGN.md](https://github.com/corvin-sh/ral/blob/main/DESIGN.md): language semantics and grammar
+- [VERIFICATION.md](https://github.com/corvin-sh/ral/blob/main/VERIFICATION.md): what is proved, under which premises, and what is trusted
+
+## Examples
+
+- [Examples index](https://github.com/corvin-sh/ral/blob/main/examples/README.md): accepted programs with a reading order
+- [Rejected programs](https://github.com/corvin-sh/ral/tree/main/examples/rejected): programs the compiler must reject, grouped by rule
+
+## Optional
+
+- [Deployment notes](https://github.com/corvin-sh/ral/blob/main/docs/deploying.md)
+- [License FAQ](https://github.com/corvin-sh/ral/blob/main/docs/license-faq.md)
+- [Runtime ABI (internal)](https://github.com/corvin-sh/ral/blob/main/docs/internals/runtime-abi.md)
