@@ -25,7 +25,7 @@ links or transcripts in commits or pull requests.
 
 You need Rust (see `rust-toolchain.toml` when present, otherwise stable), z3, a C
 toolchain and the SQLite development library (install commands are in the
-[README](README.md#install)), Python 3 for the end-to-end tests, and
+[README](README.md#try-it-in-2-minutes)), Python 3 for the end-to-end tests, and
 [`just`](https://github.com/casey/just). The Lean toolchain pinned in
 `proofs/lean-toolchain` is needed only for the proof checks.
 

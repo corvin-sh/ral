@@ -22,12 +22,12 @@ For a typed proof handoff use `C1 check FILE.ral --typed-evidence` for the
 self-hosted compiler, or `ralc check FILE.ral --typed-evidence --format json`
 for the seed. Keep the actual compiler's build closure and lock separately
 from its parent's. Retain `proofs/typed-vc.json` alongside the
-original receipts. See [the export profile](README.md#export-typed-verification-conditions).
+original receipts. See [the export profile](docs/proof-evidence.md#export-typed-verification-conditions).
 Bind the source and compiler hashes independently. Preserve every occurrence,
 including domain checks. Use `kind` and the positive `goal`, not the sign of the
 last SMT assertion or the solver's answer. A typed packet is not a proof.
 
-For Core memory effects use [Proof-Native v2](README.md#proof-native-v2).
+For Core memory effects use [Proof-Native v2](docs/proof-evidence.md#proof-native-v2).
 Request `--function Module.name` for the callee and its consumers in one replay.
 Check `may_write`, `bindings`, `frames` and retained operand effects, including
 the error path. Reuse only the approved dependency closure, not names or old v1

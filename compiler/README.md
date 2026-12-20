@@ -14,7 +14,7 @@ source again.
 - **Tests:** the `selftest*.ral` files are the compiler's own regression programs.
 - **`host-abi.json`:** the interface the compiled compiler expects from its host.
 - **`--proof-native`:** trailing Core option. The self-hosted backend emits ordered
-  mutations and resolved effect markers for [cross-checking the seed](../README.md#proof-native-v2);
+  mutations and resolved effect markers for [cross-checking the seed](../docs/proof-evidence.md#proof-native-v2);
   neither these comments nor the build alone certify a function.
 
 ## How it is built and checked
