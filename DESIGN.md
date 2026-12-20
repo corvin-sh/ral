@@ -855,8 +855,8 @@ consult README for actual integration executions and their failures.
 ## Self-hosting target and kernel/library boundary
 
 The agreed target is a compiler implemented in RAL, retaining the Rust backend
-and external Z3. The source baseline is published R7 plus the verified R8
-operational-failure and typed relational changes. Frozen source snapshots,
+and external Z3. The source baseline includes the operational-failure and typed relational
+changes. Frozen source snapshots,
 hashes, original failures and publication receipts are retained under
 `verification/self-hosting/`. This target does not declare every feature family complete.
 

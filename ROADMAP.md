@@ -8,7 +8,7 @@ the [issue tracker](https://github.com/corvin-sh/ral/issues).
    does not require building from source.
 3. **Self-hosting on Linux.** The self-hosting reproduction runs on macOS only today;
    add a Linux sandbox so it can run in CI.
-4. **Compiler on the verified foundation.** Move the production compiler onto the
+4. **Compiler on the Lean foundation.** Move the production compiler onto the
    Lean foundation in `proofs/` and repeat the full self-hosting run.
 5. **End-to-end acceptance.** An acceptance chain from source program to running
    service, and a trial of extending the language under it.

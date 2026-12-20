@@ -26,7 +26,7 @@ The project tracks this work as twelve milestones:
 | Derived language forms | Surface forms with proved elaboration | accepted |
 | Proven standard library | Nat arithmetic, sequences, bounded buffers, finite maps, framing, sorting, structural equality | accepted |
 | Checker and VC generation | `Std.WP` over the actual core `execute`; Z3 for linear goals, then `omega` proves the original Lean goal after `unsat`, so solver output never becomes an axiom | accepted |
-| Verified compiler transformations | The compiler's own transformations, verified | accepted |
+| Compiler transformations | The compiler's own transformations, proved correct in the Lean model | accepted |
 | State and effects | State, effect and runtime composition rules | accepted |
 | Domain libraries | Transactions, authorization, history and replay, resources, protocols, work, storage, migration, collections, relational operations, sagas | accepted |
 | Constructive generation | Two proved schemes that build a program together with its certificate (specialization, typed composition) | accepted |
@@ -123,7 +123,7 @@ python3 proofs/check_ral.py --profile domains --command-timeout 900 \
   SQLite, adapters, boundary decoding, and the caller-owned challenge in
   admission.
 - Nonlinear multiplication/division/remainder are not covered by the
-  automation front-end in the verified foundation.
+  automation front-end in the Lean foundation.
 - Distributed coordination (etcd lease expiry versus a late SQLite commit, in
   coordinator fencing) keeps a stored negative witness; that stronger
   guarantee is not proved.
