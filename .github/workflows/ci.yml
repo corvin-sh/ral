@@ -89,7 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: No Cyrillic in tracked files
-        run: "! git grep -nP '[\\x{0400}-\\x{04FF}]'"
+        run: "! git grep -nIP '[\\x{0400}-\\x{04FF}]'"
 
   dco:
     name: DCO sign-off
