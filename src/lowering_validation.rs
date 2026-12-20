@@ -361,7 +361,7 @@ impl Validator<'_> {
         }
         // Pure scalar functions preserve ordered arguments and verify each
         // runtime contract in the same order as the reified call evaluator.
-        let mut code = String::from("// Generated only after RAL verification; native expressions, not an AST interpreter.\n#![allow(unused_parens, unused_variables, dead_code)]\nuse ral_runtime::{Kind, Case, TypedValue, Apply, Check, Field, Rule, Transition, Table, Policy, BigInt, MultiTransition, RowBinding, Route, WireFormat, Queue, Job, WorkEffect, ObjectStore};\n");
+        let mut code = String::from("// Generated only after RAL verification; native expressions, not an AST interpreter.\n#![allow(unused_parens, unused_variables, unused_imports, dead_code)]\nuse ral_runtime::{Kind, Case, TypedValue, Apply, Check, Field, Rule, Transition, Table, Policy, BigInt, MultiTransition, RowBinding, Route, WireFormat, Queue, Job, WorkEffect, ObjectStore};\n");
         for (index, f) in self.program.functions.iter().enumerate() {
             let Function {
                 name: _,

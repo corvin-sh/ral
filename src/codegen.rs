@@ -949,7 +949,7 @@ pub fn generate(program: &Program) -> Result<String, String> {
         program,
         next_binding: Cell::new(0),
     };
-    let mut output = String::from("// Generated only after RAL verification; native expressions, not an AST interpreter.\n#![allow(unused_parens, unused_variables, dead_code)]\nuse ral_runtime::{Kind, Case, TypedValue, Apply, Check, Field, Rule, Transition, Table, Policy, BigInt, MultiTransition, RowBinding, Route, WireFormat, Queue, Job, WorkEffect, ObjectStore};\n");
+    let mut output = String::from("// Generated only after RAL verification; native expressions, not an AST interpreter.\n#![allow(unused_parens, unused_variables, unused_imports, dead_code)]\nuse ral_runtime::{Kind, Case, TypedValue, Apply, Check, Field, Rule, Transition, Table, Policy, BigInt, MultiTransition, RowBinding, Route, WireFormat, Queue, Job, WorkEffect, ObjectStore};\n");
     for (index, decl) in program.types.iter().enumerate() {
         if let TypeShape::Record { fields, .. } = &decl.shape {
             let lifetime = if generator.borrowed_type(&decl.name)? {

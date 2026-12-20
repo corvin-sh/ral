@@ -288,6 +288,7 @@ pub(crate) fn inbox_effect_once(
 
 /// Savepoints only nest within a caller-owned attempt; a failed rollback is
 /// never treated as a confirmed abort or a retry authorization.
+#[allow(dead_code)] // kept for nested attempts; no generated program uses it yet
 pub(crate) fn savepoint<T>(
     db: &Connection,
     operation: impl FnOnce(&Connection) -> Result<T, Failure>,
