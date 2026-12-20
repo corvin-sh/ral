@@ -202,6 +202,7 @@ impl Auth {
 
     /// Hyper/other HTTP adapters must pass every header occurrence (including
     /// duplicates); invalid UTF-8 header values are rejected before calling.
+    #[allow(dead_code)] // entry point for HTTP adapters other than tiny_http
     pub(super) fn http_pairs<'a>(
         &self,
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,

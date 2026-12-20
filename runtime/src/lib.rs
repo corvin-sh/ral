@@ -31,13 +31,15 @@ use serde::de::{DeserializeSeed, Error as _, MapAccess, Visitor};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 pub use storage::ObjectStore;
 use tiny_http::{Header, Method};
 pub use work::{Job, Queue, WorkEffect};
 
+// `check` is compared by address; equal kinds share the same generated function.
+#[allow(unpredictable_function_pointer_comparisons)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Kind {
     Int {
@@ -980,6 +982,7 @@ pub(crate) fn append_audit(
     append_audit_record(db, table, id, operation, principal, old, row_json(table, id, new), key)
 }
 
+#[allow(dead_code)] // kept for delete paths that record the old row
 pub(crate) fn append_audit_deleted(
     db: &Connection,
     table: &Table,
